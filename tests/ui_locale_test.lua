@@ -1,65 +1,12 @@
 -- Run from the repository root: lua tests/ui_locale_test.lua
 -- Exercise real settings and route layout; does not emulate WoW font rendering.
-local objects = {}
-local methods = {}
-local function newObject(parent)
-    local obj = setmetatable({ parent = parent, shown = true, scripts = {}, width = 0, height = 0 }, {
-        __index = function(_, key)
-            if methods[key] then return methods[key] end
-            if key:match('^Set') or key:match('^Enable') or key:match('^Register')
-                or key:match('^Clear') or key:match('^Add') then return function() end end
-        end,
-    })
-    objects[#objects + 1] = obj
-    return obj
-end
-function methods:SetScript(event, callback) self.scripts[event] = callback end
-function methods:SetSize(w, h) self.width, self.height = w, h end
-function methods:SetWidth(w) self.width = w end
-function methods:SetHeight(h) self.height = h end
-function methods:GetWidth() return self.width end
-function methods:GetHeight() return self.height end
-function methods:SetText(text) self.text = text end
-function methods:GetText() return self.text end
-function methods:SetColorTexture(...) self.color = { ... } end
-function methods:SetPoint(...) self.point = { ... } end
-function methods:GetPoint() return 'TOPLEFT', nil, 'TOPLEFT', 0, 0 end
-function methods:Show() self.shown = true end
-function methods:Hide() self.shown = false end
-function methods:IsShown() return self.shown end
-function methods:IsVisible() return self.shown and (not self.parent or self.parent:IsVisible()) end
-function methods:GetFrameLevel() return 1 end
-function methods:GetScale() return 1 end
-function methods:GetChecked() return self.checked end
-methods.CreateFontString = newObject
-methods.CreateTexture = newObject
-methods.CreateMaskTexture = newObject
-methods.GetHighlightTexture = newObject
-
+local mock = dofile("tests/ui_mock.lua")
+local objects
 local function setup(locale)
-    objects = {}
-    _G.GetLocale = function() return locale end
-    _G.CreateFrame = function(_, name, parent, template)
-        local obj = newObject(parent)
-        if name then _G[name] = obj end
-        if template == 'OptionsSliderTemplate' then
-            obj.Low, obj.High, obj.Text = newObject(obj), newObject(obj), newObject(obj)
-        end
-        return obj
-    end
-    _G.UIParent = newObject()
-    UIParent:SetSize(1920, 1080)
-    _G.STANDARD_TEXT_FONT = 'client-font'
-    _G.SlashCmdList = {}
-    _G.tinsert = table.insert
-    _G.UISpecialFrames = {}
-    _G.C_Timer = { After = function(_, callback) callback() end }
-    _G.Settings = { RegisterCanvasLayoutCategory = function() return {} end, RegisterAddOnCategory = function() end }
-    local H = {}
-    assert(loadfile('MDTHelper/Locales.lua'))('MDTHelper', H)
-    assert(loadfile('MDTHelper/Core.lua'))('MDTHelper', H)
-    assert(loadfile('MDTHelper/RouteGuide.lua'))('MDTHelper', H)
-    assert(loadfile('MDTHelper/Settings.lua'))('MDTHelper', H)
+    local S = mock(locale)
+    objects = S.objects
+    S:load("Locales", "Core", "Widgets", "RouteGuide", "Launcher", "Settings")
+    local H = S.H
     H.activeDungeon = true
     H.totalForcesRequired = 300
     for i = 1, 3 do
@@ -106,7 +53,7 @@ for _, locale in ipairs({ 'enUS', 'zhCN', 'deDE' }) do
     local expandedHeight = MDTHelperGuide:GetHeight()
     local mobName = findText('Enemy A')
     assert(mobName:IsVisible())
-    findText(chinese and '第 1 / 3 波 |r' or 'Pull 1 / 3 |r')
+    findText(chinese and '第 1 / 3 波' or 'Pull 1 / 3')
     local checkbox = findText(H.L['Compact Mode']).parent
     checkbox.checked = true
     checkbox.scripts.OnClick(checkbox)
@@ -123,13 +70,6 @@ for _, locale in ipairs({ 'enUS', 'zhCN', 'deDE' }) do
     checkbox.checked = false
     checkbox.scripts.OnClick(checkbox)
     assert(not H.db.compactMode and mobName:IsVisible())
-    _G.hooksecurefunc = function(object, method, hook)
-        local original = object[method]
-        object[method] = function(...)
-            original(...)
-            hook(...)
-        end
-    end
     assert(loadfile('MDTHelper/MapPopout.lua'))('MDTHelper', H)
     local mapOnlyCheckbox = findText(H.L['Map Only']).parent
     assert(H.db.mapOnly == false, 'map-only mode must be opt-in')

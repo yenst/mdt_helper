@@ -1,0 +1,3 @@
+# Local test builds and Python bytecode
+/dist/
+__pycache__/

@@ -1,5 +1,5 @@
 local H = MDTHelper
-local L = H.L
+local L, UI = H.L, H.UI
 
 ------------------------------------------------------------------------
 -- Constants — match MDT exactly: sizex=840, sizey=555
@@ -10,11 +10,15 @@ local DEFAULT_W = 300
 local DEFAULT_H = 300
 local MIN_SIZE = 150
 local MAX_SIZE = 800
-local FONT = STANDARD_TEXT_FONT
 local BLIP_SIZE = 13
 local BLIP_BOSS_SIZE = 25
-local TITLE_H = 24
+local OFF_ROUTE_ALPHA = 0.4
+local TITLE_H = 26
 local ZOOM_BORDER = 50
+local ROUTE_PAD = 18 -- Screen units, including the 25px boss portrait and its ring.
+local ROUTE_SPAN = 200 -- MDT units across a compact window.
+local BTN_SZ, BTN_GAP, CONTROL_RIGHT = 22, 2, 18
+local CONTROL_W = 3 * BTN_SZ + 2 * BTN_GAP
 local SURROUND_RADIUS = 20 -- only show surrounding mobs within this distance of the pull bbox
 
 ------------------------------------------------------------------------
@@ -25,18 +29,21 @@ local currentSublevel = 1
 local userZoomOffset = 0 -- manual zoom adjustment: negative = zoom out, positive = zoom in
 local userPanOffsetX = 0 -- manual pan offset in panel-space pixels
 local userPanOffsetY = 0 -- manual pan offset in panel-space pixels
-local lastPullIdx = nil  -- track pull changes to reset zoom offset
+local lastPullIdx, lastFullRoute, lastPreset, lastSource, manualFloor
+local fitWholeRoute = false
+local function ResetView()
+    fitWholeRoute = false
+    userZoomOffset, userPanOffsetX, userPanOffsetY = 0, 0, 0
+end
 
 ------------------------------------------------------------------------
 -- Main frame (outer chrome: title bar, backdrop, resize)
 ------------------------------------------------------------------------
 local mf = CreateFrame("Frame", "MDTHelperMapPopout", UIParent, "BackdropTemplate")
 mf:SetSize(DEFAULT_W, DEFAULT_H)
-mf:SetPoint("CENTER")
+UI.Place(mf, "mapPopoutPoint")
 mf:SetFrameStrata("MEDIUM")
-mf:SetClampedToScreen(true)
 mf:EnableMouse(true)
-mf:SetMovable(true)
 mf:Hide()
 
 mf:SetBackdrop({
@@ -61,163 +68,75 @@ titleBg:SetAllPoints()
 titleBg:SetColorTexture(0.08, 0.08, 0.08, 1)
 
 local titleText = titleBar:CreateFontString(nil, "OVERLAY")
-titleText:SetFont(FONT, 10, "OUTLINE")
-titleText:SetTextColor(0, 0.8, 1)
+UI.Font(titleText, 11)
 titleText:SetText(L["Map"])
+titleText:SetJustifyH("CENTER")
+titleText:SetWordWrap(false)
 
--- Nav buttons (prev/next pull)
-local prevPullBtn = CreateFrame("Button", nil, titleBar)
-prevPullBtn:SetSize(16, TITLE_H)
-prevPullBtn:SetPoint("LEFT", 2, 0)
-prevPullBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-prevPullBtn:GetHighlightTexture():SetAlpha(0.3)
-local prevPullTxt = prevPullBtn:CreateFontString(nil, "OVERLAY")
-prevPullTxt:SetFont(FONT, 12, "OUTLINE")
-prevPullTxt:SetPoint("CENTER")
-prevPullTxt:SetText("<")
-prevPullTxt:SetTextColor(0.7, 0.7, 0.7)
-prevPullBtn:SetScript("OnClick", function() H:RetreatPull() end)
-prevPullBtn:SetScript("OnEnter", function(self)
-    prevPullTxt:SetTextColor(0, 0.8, 1)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(L["Previous pull"], 1, 1, 1)
-    GameTooltip:Show()
-end)
-prevPullBtn:SetScript("OnLeave", function()
-    prevPullTxt:SetTextColor(0.7, 0.7, 0.7)
-    GameTooltip:Hide()
-end)
-
-titleText:SetPoint("LEFT", prevPullBtn, "RIGHT", 0, 0)
-
-local nextPullBtn = CreateFrame("Button", nil, titleBar)
-nextPullBtn:SetSize(16, TITLE_H)
-nextPullBtn:SetPoint("LEFT", titleText, "RIGHT", 0, 0)
-nextPullBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-nextPullBtn:GetHighlightTexture():SetAlpha(0.3)
-local nextPullTxt = nextPullBtn:CreateFontString(nil, "OVERLAY")
-nextPullTxt:SetFont(FONT, 12, "OUTLINE")
-nextPullTxt:SetPoint("CENTER")
-nextPullTxt:SetText(">")
-nextPullTxt:SetTextColor(0.7, 0.7, 0.7)
-nextPullBtn:SetScript("OnClick", function() H:AdvancePull() end)
-nextPullBtn:SetScript("OnEnter", function(self)
-    nextPullTxt:SetTextColor(0, 0.8, 1)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(L["Next pull"], 1, 1, 1)
-    GameTooltip:Show()
-end)
-nextPullBtn:SetScript("OnLeave", function()
-    nextPullTxt:SetTextColor(0.7, 0.7, 0.7)
-    GameTooltip:Hide()
-end)
-
-local closeBtn = CreateFrame("Button", nil, titleBar, "UIPanelCloseButtonNoScripts")
-closeBtn:SetSize(18, 18)
-closeBtn:SetPoint("RIGHT", -2, 0)
-closeBtn:SetScript("OnClick", function()
-    mf:Hide()
-    H.db.mapPopout = false
-end)
-
--- Forward declare UpdateMapPopout so buttons can call it
+local warning = UI.RouteWarning(mf)
+local mapTop = TITLE_H
 local UpdateMapPopout
+local prevPullBtn = UI.Button(titleBar, "prev", L["Previous Pull"], function() H:RetreatPull() end)
+prevPullBtn:SetPoint("LEFT", 2, 0)
+local nextPullBtn = UI.Button(titleBar, "next", L["Next Pull"], function() H:AdvancePull() end)
+nextPullBtn:SetPoint("LEFT", prevPullBtn, "RIGHT")
 
--- Surround mobs toggle button (in title bar, next to close)
-local surroundBtn = CreateFrame("Button", nil, titleBar)
-surroundBtn:SetSize(16, 16)
-surroundBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
-local surroundIcon = surroundBtn:CreateTexture(nil, "ARTWORK")
-surroundIcon:SetSize(14, 14)
-surroundIcon:SetPoint("CENTER")
-surroundIcon:SetAtlas("Waypoint-MapPin-Untracked", false)
-surroundBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-surroundBtn:GetHighlightTexture():SetAlpha(0.3)
-
-local function UpdateSurroundBtnColor()
+local closeBtn = UI.Button(titleBar, "close", L["Close"], function() H:ToggleMapPopout() end)
+closeBtn:SetPoint("RIGHT", -2, 0)
+local surroundBtn = UI.Button(titleBar, "nearby", function(tip)
     if H.db.mapFullRoute then
-        surroundIcon:SetAtlas("Waypoint-MapPin-Tracked", false)
-        surroundIcon:SetDesaturated(true)
-        surroundIcon:SetAlpha(0.3)
+        tip:SetText(L["Surrounding Mobs"])
+        tip:AddLine(L["Not available in full route view"], 0.8, 0.8, 0.8)
     else
-        local on = H.db.mapShowSurround ~= false
-        surroundIcon:SetAtlas(on and "Waypoint-MapPin-Untracked" or "Waypoint-MapPin-Tracked", false)
-        surroundIcon:SetDesaturated(false)
-        surroundIcon:SetAlpha(1)
+        local state = H.db.mapShowSurround ~= false and L["shown"] or L["hidden"]
+        tip:SetText(L["Surrounding Mobs: "] .. state, 1, 1, 1)
     end
-end
-
-surroundBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    if H.db.mapFullRoute then
-        GameTooltip:SetText(L["Surrounding mobs"], 0.5, 0.5, 0.5)
-        GameTooltip:AddLine(L["Not available in full route view"], 0.5, 0.5, 0.5)
-    else
-        local on = H.db.mapShowSurround ~= false
-        GameTooltip:SetText(L["Surrounding mobs: "] .. (on and L["shown"] or L["hidden"]), 1, 1, 1)
-    end
-    GameTooltip:Show()
+end, function()
+    H.db.mapShowSurround = H.db.mapShowSurround == false
+    UpdateMapPopout(true)
+    if H.RefreshSettings then H:RefreshSettings() end
 end)
-surroundBtn:SetScript("OnLeave", function()
-    UpdateSurroundBtnColor()
-    GameTooltip:Hide()
-end)
-surroundBtn:SetScript("OnMouseDown", function()
-    if H.db.mapFullRoute then return end
-    H.db.mapShowSurround = not (H.db.mapShowSurround ~= false)
-    UpdateSurroundBtnColor()
-    if UpdateMapPopout then UpdateMapPopout() end
-end)
+surroundBtn:SetPoint("RIGHT", closeBtn, "LEFT")
 
--- Full route toggle button (in title bar, next to surround toggle)
-local fullRouteBtn = CreateFrame("Button", nil, titleBar)
-fullRouteBtn:SetSize(16, 16)
-fullRouteBtn:SetPoint("RIGHT", surroundBtn, "LEFT", -2, 0)
-fullRouteBtn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-fullRouteBtn:GetHighlightTexture():SetAlpha(0.3)
-local fullRouteIcon = fullRouteBtn:CreateTexture(nil, "ARTWORK")
-fullRouteIcon:SetSize(14, 14)
-fullRouteIcon:SetPoint("CENTER")
-
-local function UpdateFullRouteBtnColor()
-    if H.db.mapFullRoute then
-        fullRouteIcon:SetAtlas("orderhall-commandbar-mapbutton-down", false)
-    else
-        fullRouteIcon:SetAtlas("orderhall-commandbar-mapbutton-up", false)
-    end
-end
-
-fullRouteBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-    local on = H.db.mapFullRoute
-    GameTooltip:SetText(L["Full route: "] .. (on and L["all pulls"] or L["current pull only"]), 1, 1, 1)
-    GameTooltip:AddLine(L["Toggle between current pull and full route view"], 0.7, 0.7, 0.7)
-    GameTooltip:Show()
-end)
-fullRouteBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-fullRouteBtn:SetScript("OnMouseDown", function()
+local fullRouteBtn = UI.Button(titleBar, "route", function(tip)
+    tip:SetText(L["Full route: "] .. (H.db.mapFullRoute and L["all pulls"] or L["current pull only"]), 1, 1, 1)
+    tip:AddLine(L["Toggle between current pull and full route view"], 0.8, 0.8, 0.8)
+end, function()
     H.db.mapFullRoute = not H.db.mapFullRoute
-    userZoomOffset = 0
-    userPanOffsetX = 0
-    userPanOffsetY = 0
-    UpdateFullRouteBtnColor()
-    if UpdateMapPopout then UpdateMapPopout() end
+    UpdateMapPopout()
+    if H.RefreshSettings then H:RefreshSettings() end
 end)
+fullRouteBtn:SetPoint("RIGHT", surroundBtn, "LEFT")
 
-titleBar:SetScript("OnMouseDown", function(_, btn)
-    if btn == "LeftButton" and not H.db.locked then mf:StartMoving() end
+-- Reserve the buttons' hit areas even at the 150 px minimum.
+titleText:SetPoint("LEFT", nextPullBtn, "RIGHT", 1, 0)
+titleText:SetPoint("RIGHT", fullRouteBtn, "LEFT", -1, 0)
+local function UpdateTitle()
+    local cur, n = H.currentPullIdx, #H.pulls
+    if mf:GetWidth() < 196 or n > 99 then
+        titleText:SetText(cur .. "/" .. n)
+    else
+        local fmt = H.db.mapFullRoute and mf:GetWidth() >= 248 and L["Route - Pull %d / %d"] or L["Pull %d / %d"]
+        titleText:SetText(string.format(fmt, cur, n))
+    end
+    UI.SetButton(prevPullBtn, nil, false, cur <= 1)
+    UI.SetButton(nextPullBtn, nil, false, cur >= n)
+    local nearby = H.db.mapShowSurround ~= false
+    UI.SetButton(surroundBtn, nearby and "nearby" or "hidden", nearby, H.db.mapFullRoute)
+    UI.SetButton(fullRouteBtn, nil, H.db.mapFullRoute)
+end
+
+UI.Draggable(titleBar, mf, "mapPopoutPoint")
+titleBar:SetScript("OnMouseUp", function(_, mouse)
+    if mouse == "RightButton" then H:ToggleSettings() end
 end)
-titleBar:SetScript("OnMouseUp", function()
-    mf:StopMovingOrSizing()
-    local scale = mf:GetEffectiveScale()
-    local uiScale = UIParent:GetEffectiveScale()
-    local left, top = mf:GetLeft(), mf:GetTop()
-    local x = (left * scale) / uiScale
-    local y = (top * scale) / uiScale - UIParent:GetHeight()
-    mf:ClearAllPoints()
-    mf:SetPoint("TOPLEFT", UIParent, "TOPLEFT", x, y)
-    H.db.mapPopoutPoint = { "TOPLEFT", "TOPLEFT", x, y }
+titleBar:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText(H:GetCurrentDungeonName() or L["Map"], unpack(UI.accent))
+    GameTooltip:AddLine(L["Right-click: Open settings"], 0.85, 0.85, 0.85)
+    GameTooltip:Show()
 end)
+titleBar:SetScript("OnLeave", GameTooltip_Hide)
 
 ------------------------------------------------------------------------
 -- ScrollFrame — same pattern as MDT: ScrollFrame > mapPanel (scroll child)
@@ -239,45 +158,42 @@ scrollFrame:SetScript("OnMouseWheel", function(_, delta)
     if UpdateMapPopout then UpdateMapPopout() end
 end)
 
--- Left-click drag to pan
-local isPanning = false
-local panStartX, panStartY = 0, 0
-
-scrollFrame:SetScript("OnMouseDown", function(_, btn)
-    if btn == "LeftButton" then
-        isPanning = true
-        local es = scrollFrame:GetEffectiveScale()
-        panStartX = GetCursorPosition() / es
-        panStartY = select(2, GetCursorPosition()) / es
-    end
-end)
-
-scrollFrame:SetScript("OnMouseUp", function(_, btn)
-    if btn == "LeftButton" then isPanning = false end
-end)
-
 local mapPanel = CreateFrame("Frame", "MDTHelperMapPanel", nil)
-mapPanel:SetSize(MDT_W, MDT_H) -- will be resized to match scrollFrame
+mapPanel:SetSize(MDT_W, MDT_H)
 scrollFrame:SetScrollChild(mapPanel)
 
-scrollFrame:SetScript("OnUpdate", function()
-    if not isPanning then return end
-    local es = scrollFrame:GetEffectiveScale()
-    local cx, cy = GetCursorPosition()
-    cx = cx / es
-    cy = cy / es
-    local dx = cx - panStartX
-    local dy = cy - panStartY
-    panStartX, panStartY = cx, cy
+-- Scrolling changes only the viewport. Never rebuild all outlines, portraits
+-- and pull labels while dragging the map.
+local function ClampScroll(value, content, viewport, zoom)
+    local limit = math.max(0, content - viewport / zoom)
+    return math.max(0, math.min(value, limit))
+end
 
-    local zoomScale = mapPanel:GetScale() or 1
-    userPanOffsetX = userPanOffsetX - dx / zoomScale
-    userPanOffsetY = userPanOffsetY + dy / zoomScale
-    if UpdateMapPopout then UpdateMapPopout() end
+local panStartX, panStartY
+local function Pan(self)
+    local x, y = GetCursorPosition()
+    local scale = self:GetEffectiveScale()
+    local zoom = mapPanel:GetScale()
+    local prevX, prevY = self:GetHorizontalScroll(), self:GetVerticalScroll()
+    local newX = ClampScroll(prevX - (x - panStartX) / scale / zoom, mapPanel:GetWidth(), self:GetWidth(), zoom)
+    local newY = ClampScroll(prevY + (y - panStartY) / scale / zoom, mapPanel:GetHeight(), self:GetHeight(), zoom)
+    panStartX, panStartY = x, y
+    userPanOffsetX = userPanOffsetX + newX - prevX
+    userPanOffsetY = userPanOffsetY + newY - prevY
+    self:SetHorizontalScroll(newX)
+    self:SetVerticalScroll(newY)
+end
+scrollFrame:SetScript("OnMouseDown", function(self, mouse)
+    if mouse ~= "LeftButton" then return end
+    panStartX, panStartY = GetCursorPosition()
+    self:SetScript("OnUpdate", Pan)
 end)
+local function StopPan(self) self:SetScript("OnUpdate", nil) end
+scrollFrame:SetScript("OnMouseUp", StopPan)
+scrollFrame:SetScript("OnHide", StopPan)
 
 ------------------------------------------------------------------------
--- Tiles: 4x3 (Blizzard) — square, size = frame:GetWidth()/4
+-- Tiles: 4x3 (Blizzard)
 ------------------------------------------------------------------------
 local tiles4 = {}
 for i = 1, 12 do
@@ -318,12 +234,20 @@ for i = 1, 10 do
 end
 
 ------------------------------------------------------------------------
--- Resize tiles to match the mapPanel width. Tiles are square.
+-- Match MDT's MainFrame:SetScale. The old 4-column texture grid has
+-- five extra units per tile. The custom 15-column grid is exactly 840.
 ------------------------------------------------------------------------
+local tileWidth
+local function TileSize(columns, scale)
+    return (MDT_W / columns + (columns == 4 and 5 or 0)) * scale
+end
+
 local function ResizeTiles(panelW)
-    local sz4 = panelW / 4
+    if tileWidth == panelW then return end
+    tileWidth = panelW
+    local sz4 = TileSize(4, panelW / MDT_W)
     for i = 1, 12 do tiles4[i]:SetSize(sz4, sz4) end
-    local sz15 = panelW / 15
+    local sz15 = TileSize(15, panelW / MDT_W)
     for i = 1, 10 do
         for j = 1, 15 do tiles15[i][j]:SetSize(sz15, sz15) end
     end
@@ -341,12 +265,17 @@ end
 
 local function LoadMapTextures(dungeonIdx, sublevel)
     HideAllTiles()
+    currentDungeonIdx = nil
     local legacy = rawget(_G, "MDT")
     if not legacy or not legacy.dungeonMaps then
         -- MDT 6.2 keeps map metadata private, but its rendered tile textures
         -- are still available on the public UI frame. Mirror those textures.
         local source = rawget(_G, "MDTFrame")
         if not source then return false end
+        -- The planner can be browsing a different dungeon during a key.
+        -- Its tiles would put this run's enemies on an unrelated map.
+        local db = H:GetMDTDB()
+        if db and db.currentDungeonIdx ~= dungeonIdx then return false end
         local shown = false
         for i = 1, 12 do
             local src = source["mapPanelTile" .. i]
@@ -422,8 +351,7 @@ local function LoadMapTextures(dungeonIdx, sublevel)
 end
 
 ------------------------------------------------------------------------
--- Portrait blip pool — frames on mapPanel with portrait + mask + ring + color overlay
--- Used for ALL mobs; current pull gets pull color overlay, others get red overlay
+-- Pooled portraits on the scroll child.
 ------------------------------------------------------------------------
 local blips = {}
 local activeBlipCount = 0
@@ -463,6 +391,7 @@ local function CreateBlip()
 
     -- Tooltip
     bf:SetScript("OnEnter", function(self)
+        if self.offRoute then self:SetAlpha(1) end
         if self.mobName then
             GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
             local txt = self.mobName
@@ -475,24 +404,31 @@ local function CreateBlip()
             if self.mobIsBoss then txt = txt .. L["\n|cffffff00Boss|r"] end
             if self.isSurrounding then txt = txt .. L["\n|cffff4444Skip|r"] end
             GameTooltip:SetText(txt)
+            if H.db.mapEditPulls then
+                GameTooltip:AddLine(L["Left-click to add, right-click to remove."], 0.85, 0.85, 0.85, true)
+            end
             GameTooltip:Show()
         end
     end)
-    bf:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    bf:SetScript("OnLeave", function(self)
+        if self.offRoute then self:SetAlpha(OFF_ROUTE_ALPHA) end
+        GameTooltip:Hide()
+    end)
 
     -- Click-to-edit: add/remove this mob from the current pull. Track the cursor
     -- on mouse-down so a press that turns into a drag doesn't toggle the pull.
-    bf:SetScript("OnMouseDown", function(self)
+    bf:SetScript("OnMouseDown", function(self, button)
         self._downX, self._downY = GetCursorPosition()
+        self._downButton = button
     end)
+    bf:SetScript("OnHide", function(self) self._downButton = nil end)
     bf:SetScript("OnMouseUp", function(self, button)
-        if not H.db.mapEditPulls then return end
-        if not self.enemyIdx or not self.cloneIdx then return end
-        if self._downX then
-            local x, y = GetCursorPosition()
-            local dx, dy = x - self._downX, y - self._downY
-            if (dx * dx + dy * dy) > 100 then return end -- moved >10px → treat as drag
-        end
+        if self._downButton ~= button then return end
+        self._downButton = nil
+        if not H.db.mapEditPulls or not self.enemyIdx or not self.cloneIdx then return end
+        local x, y = GetCursorPosition()
+        local dx, dy = x - self._downX, y - self._downY
+        if dx*dx + dy*dy > 100 then return end
         if button == "LeftButton" then
             H:TogglePullMob(self.enemyIdx, self.cloneIdx, true)
         elseif button == "RightButton" then
@@ -516,7 +452,7 @@ local function HideAllBlips()
 end
 
 ------------------------------------------------------------------------
--- Pull number label pool — frames that hide on hover so blips get clicks
+-- Pull number labels pass pointer input through to the enemies below.
 ------------------------------------------------------------------------
 local pullLabels = {}
 local activeLabelCount = 0
@@ -539,93 +475,87 @@ local function HideAllLabels()
     activeLabelCount = 0
 end
 
-local GetBaseScale -- forward declare; defined in "Zoom to pull" section
-local UpdateAllOutlines -- forward declare; defined after UpdateOutlines
+-- Both grids share the same origin and MDT coordinates, even when the
+-- visible tiles occupy only part of the scroll child.
+local function GetBaseScale()
+    return (tileWidth or MDT_W) / MDT_W
+end
 
 ------------------------------------------------------------------------
 -- Pull outline drawing (convex hull, same approach as MDT PullOutlines)
 ------------------------------------------------------------------------
 local OUTLINE_ALPHA = 0.8
 
-local function hullIsLowerLeft(a, b)
-    if a[1] < b[1] then return true end
-    if a[1] > b[1] then return false end
-    return a[2] < b[2]
+-- Monotone chain retains the endpoints of collinear packs and handles
+-- multiple spawns sharing a point without a traversal limit.
+local function ByPosition(a, b)
+    return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
 end
 
-local function hullIsLeftOf(a, b, c)
-    return (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]) < 0
+local function Cross(a, b, c)
+    return (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1])
 end
 
-local function ComputeConvexHull(pts)
-    if not pts or #pts == 0 then return nil end
-    if #pts <= 2 then return pts end
-    local ll = 1
-    for i = 2, #pts do
-        if not pts[i][1] or not pts[ll][1] then return nil end
-        if hullIsLowerLeft(pts[i], pts[ll]) then ll = i end
-    end
-    local hull, final, tries = {}, 1, 0
-    repeat
-        hull[#hull + 1] = ll
-        final = 1
-        for j = 2, #pts do
-            if ll == final or hullIsLeftOf(pts[ll], pts[final], pts[j]) then final = j end
+local function Hull(points)
+    if #points <= 1 then return points end
+    table.sort(points, ByPosition)
+    local hull = {}
+    local function Add(p, base)
+        while #hull > base and Cross(hull[#hull-1], hull[#hull], p) <= 0 do
+            hull[#hull] = nil
         end
-        ll = final
-        tries = tries + 1
-    until final == hull[1] or tries > 100
-    local out = {}
-    for _, idx in ipairs(hull) do out[#out + 1] = pts[idx] end
-    return out
-end
-
-local function ComputeCentroid(pts)
-    local rx, ry = 0, 0
-    for _, v in ipairs(pts) do
-        if not v[1] or not v[2] then return nil end
-        rx, ry = rx + v[1], ry + v[2]
+        hull[#hull+1] = p
     end
-    return rx / #pts, ry / #pts
+    for i = 1, #points do Add(points[i], 1) end
+    local base = #hull
+    for i = #points-1, 1, -1 do Add(points[i], base) end
+    hull[#hull] = nil
+    return hull
 end
 
-local function ExpandPolygon(poly, nPts, radius)
-    local res = {}
-    for i = 1, #poly do
-        local x, y = poly[i][1], poly[i][2]
-        if not x or not y then return nil end
-        for j = 1, nPts do
-            res[#res + 1] = {
-                x + radius * math.cos(2 * math.pi / nPts * j),
-                y + radius * math.sin(2 * math.pi / nPts * j),
-            }
+local circle = {}
+for i = 1, 20 do
+    local angle = math.pi * 2 * i / 20
+    circle[i] = { math.cos(angle), math.sin(angle) }
+end
+
+local function RoundedHull(positions, scale, radius, bossRadius)
+    local vertices = {}
+    for _, cp in ipairs(positions) do
+        if cp.sublevel == currentSublevel then
+            vertices[#vertices+1] = { cp.x * scale, cp.y * scale, cp.isBoss and bossRadius or radius }
         end
     end
-    return res
+    local expanded = {}
+    for _, v in ipairs(Hull(vertices)) do
+        for _, offset in ipairs(circle) do
+            expanded[#expanded+1] = { v[1] + v[3] * offset[1], v[2] + v[3] * offset[2] }
+        end
+    end
+    return Hull(expanded)
 end
 
--- Texture pools for hull outlines
-local hullTextures, hullPool = {}, {}
+local outlines, outlineCount = {}, 0
 local SQUARE_TEX = "Interface\\AddOns\\MythicDungeonTools\\Textures\\Square_White"
 local CIRCLE_TEX = "Interface\\AddOns\\MythicDungeonTools\\Textures\\Circle_White"
 
 local function GetHullTex()
-    if #hullPool > 0 then
-        local t = table.remove(hullPool)
+    outlineCount = outlineCount + 1
+    local t = outlines[outlineCount]
+    if t then
         t:SetRotation(0)
         t:SetTexCoord(0, 1, 0, 1)
         t:ClearAllPoints()
-        return t
+    else
+        t = mapPanel:CreateTexture(nil, "ARTWORK", nil, -5)
+        outlines[outlineCount] = t
     end
-    return mapPanel:CreateTexture(nil, "ARTWORK", nil, -5)
+    return t
 end
 
 local function ReleaseOutlines()
-    for i = #hullTextures, 1, -1 do
-        hullTextures[i]:Hide()
-        hullPool[#hullPool + 1] = hullTextures[i]
-        hullTextures[i] = nil
-    end
+    for i = 1, outlineCount do outlines[i]:Hide() end
+    outlineCount = 0
 end
 
 local function DrawOutlineCircle(x, y, sz, r, g, b, a)
@@ -635,7 +565,6 @@ local function DrawOutlineCircle(x, y, sz, r, g, b, a)
     t:SetSize(sz * 1.1, sz * 1.1)
     t:SetPoint("CENTER", tiles4[1], "TOPLEFT", x, y)
     t:Show()
-    hullTextures[#hullTextures + 1] = t
 end
 
 local function DrawOutlineLine(x1, y1, x2, y2, thickness, r, g, b, a)
@@ -644,114 +573,35 @@ local function DrawOutlineLine(x1, y1, x2, y2, thickness, r, g, b, a)
     t:SetVertexColor(r, g, b, a)
     DrawLine(t, tiles4[1], x1, y1, x2, y2, thickness, 1.1, "TOPLEFT")
     t:Show()
-    hullTextures[#hullTextures + 1] = t
     DrawOutlineCircle(x1, y1, thickness * 0.9, r, g, b, a)
 end
 
-local UpdateOutlines -- forward declare
-
-UpdateOutlines = function()
-    ReleaseOutlines()
-    if not H.pulls or not H.currentPullIdx then return end
-
-    local pull = H.pulls[H.currentPullIdx]
-    if not pull or not pull.clonePositions or #pull.clonePositions == 0 then return end
-
-    local baseScale = GetBaseScale()
-    local zoomScale = mapPanel:GetScale() or 1
-
-    -- Collect vertices in mapPanel coordinates
-    local verts = {}
-    for _, cp in ipairs(pull.clonePositions) do
-        if cp.sublevel == currentSublevel then
-            verts[#verts + 1] = { cp.x * baseScale, cp.y * baseScale }
-        end
+local function DrawPull(pull, color, alpha, width)
+    if not pull or not pull.clonePositions then return end
+    local zoom = mapPanel:GetScale()
+    local bossRadius = H.db.mapFullRoute and (BLIP_BOSS_SIZE / 2 + 3) / zoom
+    local hull = RoundedHull(pull.clonePositions, GetBaseScale(), (BLIP_SIZE / 2 + 5) / zoom, bossRadius)
+    for i, a in ipairs(hull) do
+        local b = hull[(i % #hull) + 1]
+        DrawOutlineLine(a[1], a[2], b[1], b[2], width / zoom, color[1], color[2], color[3], alpha)
     end
-    if #verts == 0 then return end
-
-    -- Pull color (default cyan)
-    local cr, cg, cb = 0, 0.8, 1
-    if pull.color and pull.color[1] then cr, cg, cb = pull.color[1], pull.color[2], pull.color[3] end
-
-    local thickness = 2 / zoomScale
-    local expandR = (BLIP_SIZE / 2 + 5) / zoomScale
-
-    -- Compute hull → expand → recompute for smooth rounded outline
-    local hull = ComputeConvexHull(verts)
-    if not hull then return end
-    local expanded = ExpandPolygon(hull, 20, expandR)
-    if not expanded then return end
-    hull = ComputeConvexHull(expanded)
-    if not hull or #hull < 2 then return end
-
-    -- Draw outline segments with smooth corners
-    for i = 1, #hull do
-        local a = hull[i]
-        local b = (i < #hull) and hull[i + 1] or hull[1]
-        DrawOutlineLine(a[1], a[2], b[1], b[2], thickness, cr, cg, cb, OUTLINE_ALPHA)
-    end
-
 end
 
-------------------------------------------------------------------------
--- Full route outlines — all pulls at once
-------------------------------------------------------------------------
-UpdateAllOutlines = function()
+local function UpdateOutlines()
     ReleaseOutlines()
-    if not H.pulls then return end
+    local pull = H.pulls[H.currentPullIdx]
+    DrawPull(pull, pull.color or UI.accent, OUTLINE_ALPHA, 2)
+end
 
-    local baseScale = GetBaseScale()
-    local zoomScale = mapPanel:GetScale() or 1
-
-    -- Draw non-current pulls first (below), then current pull on top
-    for pass = 1, 2 do
-        for pullIdx, pull in ipairs(H.pulls) do
-            local isCurrent = (pullIdx == H.currentPullIdx)
-            if (pass == 1 and not isCurrent) or (pass == 2 and isCurrent) then
-                if pull.clonePositions and #pull.clonePositions > 0 then
-                    local verts = {}
-                    for _, cp in ipairs(pull.clonePositions) do
-                        if cp.sublevel == currentSublevel then
-                            verts[#verts + 1] = { cp.x * baseScale, cp.y * baseScale }
-                        end
-                    end
-                    if #verts > 0 then
-                        -- Current pull: cyan, others: white
-                        local cr, cg, cb = 1, 1, 1
-                        local alpha, thickness
-                        if isCurrent then
-                            cr, cg, cb = 0, 0.8, 1
-                            alpha = 1.0
-                            thickness = 4 / zoomScale
-                        elseif pull.completed then
-                            alpha = 0.35
-                            thickness = 1.5 / zoomScale
-                        else
-                            alpha = 0.6
-                            thickness = 2 / zoomScale
-                        end
-
-                        local expandR = (BLIP_SIZE / 2 + 5) / zoomScale
-
-                        local hull = ComputeConvexHull(verts)
-                        if hull then
-                            local expanded = ExpandPolygon(hull, 20, expandR)
-                            if expanded then
-                                hull = ComputeConvexHull(expanded)
-                                if hull and #hull >= 2 then
-                                    for i = 1, #hull do
-                                        local a = hull[i]
-                                        local b = (i < #hull) and hull[i + 1] or hull[1]
-                                        DrawOutlineLine(a[1], a[2], b[1], b[2], thickness, cr, cg, cb, alpha)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+local WHITE = { 1, 1, 1 }
+local function UpdateAllOutlines()
+    ReleaseOutlines()
+    for i, pull in ipairs(H.pulls) do
+        if i ~= H.currentPullIdx then
+            DrawPull(pull, WHITE, pull.completed and 0.35 or 0.6, pull.completed and 1.5 or 2)
         end
     end
+    DrawPull(H.pulls[H.currentPullIdx], UI.accent, 1, 4)
 end
 
 ------------------------------------------------------------------------
@@ -774,23 +624,19 @@ local function GetPullSublevel(pull)
 end
 
 ------------------------------------------------------------------------
--- Sublevel buttons (in title bar)
+-- Legacy floor controls use their own row so they cannot cover the title.
 ------------------------------------------------------------------------
 local sublevelButtons = {}
 
 local function UpdateSublevelHighlight()
     for _, btn in ipairs(sublevelButtons) do
         if btn.idx == currentSublevel then
-            btn.text:SetTextColor(0, 0.8, 1)
+            btn.text:SetTextColor(unpack(UI.accent))
         else
             btn.text:SetTextColor(0.5, 0.5, 0.5)
         end
     end
 end
-
-local UpdateBlips -- forward declare
-local UpdateFullRouteBlips -- forward declare
-local UpdateFullRouteLabels -- forward declare
 
 local function UpdateSublevelButtons(dungeonIdx)
     for _, btn in ipairs(sublevelButtons) do btn:Hide() end
@@ -803,29 +649,25 @@ local function UpdateSublevelButtons(dungeonIdx)
 
     for i = 1, #sublevels do
         if not sublevelButtons[i] then
-            local btn = CreateFrame("Frame", nil, titleBar)
-            btn:SetSize(16, 16)
+            local btn = CreateFrame("Button", nil, mf)
+            btn:SetSize(20, 20)
+            btn:SetFrameLevel(mf:GetFrameLevel() + 30)
             btn:EnableMouse(true)
             local bg = btn:CreateTexture(nil, "BACKGROUND")
             bg:SetAllPoints()
             bg:SetColorTexture(0.15, 0.15, 0.15, 1)
             local txt = btn:CreateFontString(nil, "OVERLAY")
-            txt:SetFont(FONT, 9, "OUTLINE")
+            UI.Font(txt, 11)
             txt:SetPoint("CENTER")
             btn.text = txt
             btn.idx = i
-            btn:SetScript("OnMouseDown", function(self)
+            btn:SetScript("OnClick", function(self)
                 if not H.dungeonIdx then return end
-                LoadMapTextures(H.dungeonIdx, self.idx)
-                UpdateSublevelHighlight()
-                if H.db.mapFullRoute then
-                    if UpdateAllOutlines then UpdateAllOutlines() end
-                    if UpdateFullRouteBlips then UpdateFullRouteBlips() end
-                    if UpdateFullRouteLabels then UpdateFullRouteLabels() end
-                else
-                    if UpdateBlips then UpdateBlips() end
-                end
+                manualFloor = self.idx
+                ResetView()
+                UpdateMapPopout()
             end)
+
             btn:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
                 local sl = legacy and legacy.dungeonSubLevels and H.dungeonIdx
@@ -839,178 +681,197 @@ local function UpdateSublevelButtons(dungeonIdx)
         sublevelButtons[i].text:SetText(tostring(i))
         sublevelButtons[i].idx = i
         sublevelButtons[i]:ClearAllPoints()
-        sublevelButtons[i]:SetPoint("RIGHT", fullRouteBtn, "LEFT", -4 - (#sublevels - i) * 20, 0)
+        local columns = math.max(1, math.floor((mf:GetWidth() - 6) / 22))
+        sublevelButtons[i]:SetPoint("TOPLEFT", 3 + ((i - 1) % columns) * 22, -mapTop - 3 - math.floor((i - 1) / columns) * 22)
         sublevelButtons[i]:Show()
     end
     UpdateSublevelHighlight()
 end
 
 ------------------------------------------------------------------------
--- Zoom to pull
+-- Camera geometry. MDT uses a negative Y from the top left. Work in
+-- positive screen distances here and convert to scroll-child units once.
 ------------------------------------------------------------------------
-GetBaseScale = function()
-    local sw = scrollFrame:GetWidth()
-    if sw <= 0 then return 1 end
-    return sw / MDT_W
-end
-
-local function ZoomToPull(pull)
-    local sw = scrollFrame:GetWidth()
-    local sh = scrollFrame:GetHeight()
-    if sw <= 0 or sh <= 0 then return end
-
-    local baseScale = sw / MDT_W
-    local panelW = MDT_W * baseScale
-    local panelH = MDT_H * baseScale
-    mapPanel:SetSize(panelW, panelH)
-    ResizeTiles(panelW)
-
-    -- Collect bounding box of clones on current sublevel
-    local minX, maxX, minY, maxY
-    if pull and pull.clonePositions then
-        for _, cp in ipairs(pull.clonePositions) do
-            if cp.sublevel == currentSublevel then
-                if not minX or cp.x < minX then minX = cp.x end
-                if not maxX or cp.x > maxX then maxX = cp.x end
-                if not minY or cp.y < minY then minY = cp.y end
-                if not maxY or cp.y > maxY then maxY = cp.y end
+local function Bounds(first, last)
+    local box
+    for i = first, last do
+        local positions = H.pulls[i].clonePositions
+        if positions then
+            for _, cp in ipairs(positions) do
+                if cp.sublevel == currentSublevel then
+                    local x, y = cp.x, -cp.y
+                    if not box then
+                        box = { left=x, right=x, top=y, bottom=y }
+                    else
+                        box.left, box.right = math.min(box.left, x), math.max(box.right, x)
+                        box.top, box.bottom = math.min(box.top, y), math.max(box.bottom, y)
+                    end
+                end
             end
         end
     end
-
-    if not minX then
-        mapPanel:SetScale(1)
-        scrollFrame:SetHorizontalScroll(0)
-        scrollFrame:SetVerticalScroll(0)
-        return
-    end
-
-    -- Pad bounding box
-    minX = minX - ZOOM_BORDER
-    maxX = maxX + ZOOM_BORDER
-    minY = minY - ZOOM_BORDER
-    maxY = maxY + ZOOM_BORDER
-
-    local diffX = maxX - minX
-    local diffY = -(minY - maxY)
-    if diffX < 1 then diffX = 1 end
-    if diffY < 1 then diffY = 1 end
-
-    local baseZoom = math.min(sw / (diffX * baseScale), sh / (diffY * baseScale))
-    local zoomScale = baseZoom + userZoomOffset
-    if zoomScale < 1 then zoomScale = 1 end
-    if zoomScale > 10 then zoomScale = 10 end
-    userZoomOffset = zoomScale - baseZoom
-
-    mapPanel:SetScale(zoomScale)
-
-    local centerX = (minX + maxX) / 2 * baseScale
-    local centerY = -(minY + maxY) / 2 * baseScale
-
-    local scrollH = centerX - sw / (2 * zoomScale) + userPanOffsetX
-    local scrollV = centerY - sh / (2 * zoomScale) + userPanOffsetY
-
-    -- Clamp
-    local maxScrollH = (panelW * zoomScale - panelW) / zoomScale
-    local maxScrollV = (panelH * zoomScale - panelH) / zoomScale
-    if maxScrollH < 0 then maxScrollH = 0 end
-    if maxScrollV < 0 then maxScrollV = 0 end
-    if scrollH < 0 then scrollH = 0 end
-    if scrollH > maxScrollH then scrollH = maxScrollH end
-    if scrollV < 0 then scrollV = 0 end
-    if scrollV > maxScrollV then scrollV = maxScrollV end
-
-    scrollFrame:SetHorizontalScroll(scrollH)
-    scrollFrame:SetVerticalScroll(scrollV)
+    return box
 end
 
-------------------------------------------------------------------------
--- Zoom for full route mode — show entire map
-------------------------------------------------------------------------
-local FULL_ROUTE_ZOOM_BORDER = 60 -- slightly wider than single-pull (50) for surrounding context
+-- Keep both tile grids, the outlines and the portraits in the same space.
+local function SetCamera(sw, sh, base, zoom, w, h, left, top, x, y)
+    ResizeTiles(MDT_W * base)
+    local ox, oy = left / zoom, -top / zoom
+    tiles4[1]:SetPoint("TOPLEFT", mapPanel, "TOPLEFT", ox, oy)
+    tiles15[1][1]:SetPoint("TOPLEFT", mapPanel, "TOPLEFT", ox, oy)
+    w, h = w / zoom, h / zoom
+    mapPanel:SetSize(w, h)
+    mapPanel:SetScale(zoom)
+    x, y = ClampScroll(x / zoom, w, sw, zoom), ClampScroll(y / zoom, h, sh, zoom)
+    local scrollX = ClampScroll(x + userPanOffsetX, w, sw, zoom)
+    local scrollY = ClampScroll(y + userPanOffsetY, h, sh, zoom)
+    userPanOffsetX, userPanOffsetY = scrollX - x, scrollY - y
+    scrollFrame:SetHorizontalScroll(scrollX)
+    scrollFrame:SetVerticalScroll(scrollY)
+end
 
-local function ZoomToFullRoute()
-    local sw = scrollFrame:GetWidth()
-    local sh = scrollFrame:GetHeight()
-    if sw <= 0 or sh <= 0 then return end
+local function ZoomToPull(sw, sh, pull)
+    local base = sw / MDT_W
+    local fit, cx, cy = 1, MDT_W / 2, MDT_H / 2
+    if pull then
+        local w, h = pull.right - pull.left, pull.bottom - pull.top
+        fit = math.min(sw / (w + 2 * ZOOM_BORDER), sh / (h + 2 * ZOOM_BORDER)) / base
+        cx, cy = (pull.left + pull.right) / 2, (pull.top + pull.bottom) / 2
+    end
+    local zoom = math.max(math.min(1, fit), math.min(10, fit + userZoomOffset))
+    userZoomOffset = zoom - fit
+    local scale = base * zoom
+    SetCamera(sw, sh, base, zoom, MDT_W * scale, MDT_H * scale, 0, 0,
+        cx * scale - sw / 2, cy * scale - sh / 2)
+end
 
-    local baseScale = sw / MDT_W
-    local panelW = MDT_W * baseScale
-    local panelH = MDT_H * baseScale
-    mapPanel:SetSize(panelW, panelH)
-    ResizeTiles(panelW)
+-- Frame the selected pack against the natural map edges. The rest of the
+-- route extends the pan range, so a distant boss cannot shift this view.
+local function FrameAxis(view, size, scale, first, last, routeFirst, routeLast)
+    local extent = size * scale
+    local low = math.min(0, first * scale - ROUTE_PAD)
+    local high = math.max(extent, last * scale + ROUTE_PAD)
+    local start = ((first + last) * scale - view) / 2
+    if high - low <= view then
+        start = (low + high - view) / 2
+    else
+        start = math.max(low, math.min(start, high - view))
+    end
+    local origin = math.min(0, start, routeFirst * scale - ROUTE_PAD)
+    local finish = math.max(extent, start + view, routeLast * scale + ROUTE_PAD)
+    return finish - origin, -origin, start - origin
+end
 
-    -- Center on the current pull's bounding box with generous padding
-    local pull = H.pulls and H.pulls[H.currentPullIdx]
-    local minX, maxX, minY, maxY
-    if pull and pull.clonePositions then
-        for _, cp in ipairs(pull.clonePositions) do
-            if cp.sublevel == currentSublevel then
-                if not minX or cp.x < minX then minX = cp.x end
-                if not maxX or cp.x > maxX then maxX = cp.x end
-                if not minY or cp.y < minY then minY = cp.y end
-                if not maxY or cp.y > maxY then maxY = cp.y end
+local function FitBounds(box, w, h)
+    return math.min((w - 2 * ROUTE_PAD) / math.max(1, box.right - box.left),
+                    (h - 2 * ROUTE_PAD) / math.max(1, box.bottom - box.top))
+end
+
+-- How far left would the pack have to move to clear the zoom controls?
+-- Only count other pulls when the player is fitting the whole floor.
+local function ControlOverlap(sw, sh, scale, left, top, whole)
+    local x, y = sw - CONTROL_RIGHT - CONTROL_W - left, sh - BTN_SZ - 4 - top
+    local overlap = 0
+    local first, last = H.currentPullIdx, H.currentPullIdx
+    if whole then first, last = 1, #H.pulls end
+    for i = first, last do
+        local positions = H.pulls[i].clonePositions
+        if positions then
+            for _, cp in ipairs(positions) do
+                local radius = cp.isBoss and ROUTE_PAD or 14
+                if cp.sublevel == currentSublevel and -cp.y * scale + radius > y then
+                    overlap = math.max(overlap, cp.x * scale + radius - x)
+                end
             end
         end
     end
+    return overlap
+end
 
-    if not minX then
-        -- No current pull on this sublevel — show whole map
-        mapPanel:SetScale(1)
-        scrollFrame:SetHorizontalScroll(0)
-        scrollFrame:SetVerticalScroll(0)
-        return
+local CONTROL_SPACE = BTN_SZ + 8
+local function ProjectBounds(sw, sh, scale, route, focus, bottom)
+    local w, left, x = FrameAxis(sw, MDT_W, scale, focus.left, focus.right, route.left, route.right)
+    local h, top, y = FrameAxis(sh - bottom, MDT_H, scale, focus.top, focus.bottom, route.top, route.bottom)
+    return w, h + bottom, left, top, x, y
+end
+
+local function FitAroundControls(sw, sh, scale, route, focus, whole, canShrink)
+    local w, h, left, top, x, y = ProjectBounds(sw, sh, scale, route, focus, 0)
+    local shift = ControlOverlap(sw, sh, scale, left - x, top - y, whole)
+    if shift > 0 and x + shift <= math.min(w - sw, left + focus.left * scale - ROUTE_PAD) then
+        x = x + shift
+    elseif shift > 0 then
+        local fit = FitBounds(focus, sw, sh - CONTROL_SPACE)
+        if canShrink or scale <= fit then
+            scale = math.min(scale, fit)
+            w, h, left, top, x, y = ProjectBounds(sw, sh, scale, route, focus, CONTROL_SPACE)
+        end
     end
+    return scale, w, h, left, top, x, y
+end
 
-    -- Wide padding so you see surrounding pulls too
-    minX = minX - FULL_ROUTE_ZOOM_BORDER
-    maxX = maxX + FULL_ROUTE_ZOOM_BORDER
-    minY = minY - FULL_ROUTE_ZOOM_BORDER
-    maxY = maxY + FULL_ROUTE_ZOOM_BORDER
+local mapCenter = { left=MDT_W/2, right=MDT_W/2, top=MDT_H/2, bottom=MDT_H/2 }
+local function ZoomToFullRoute(sw, sh, pull)
+    local base = math.min(sw / MDT_W, sh / MDT_H)
+    local route = Bounds(1, #H.pulls) or mapCenter
+    local whole = fitWholeRoute or not pull
+    local focus = whole and route or pull
+    -- Keep adjacent packs at a stable scale. Fill both axes unless the
+    -- selected pack needs more room, or this floor has no planned enemies.
+    local cover = math.max(sw / MDT_W, sh / MDT_H)
+    local context = math.max(cover, math.min(1, sw / ROUTE_SPAN))
+    local target = route == mapCenter and base or math.min(context, FitBounds(focus, sw, sh), base * 10)
+    local scale, w, h, left, top, x, y = FitAroundControls(sw, sh, target, route, focus, whole, true)
 
-    local diffX = maxX - minX
-    local diffY = -(minY - maxY)
-    if diffX < 1 then diffX = 1 end
-    if diffY < 1 then diffY = 1 end
+    -- Wheel steps start from the actual fit, including any space reserved
+    -- for controls. Recomputing that fit after a step can reverse the zoom.
+    if math.abs(userZoomOffset) < 0.000001 then
+        userZoomOffset = 0
+    else
+        local auto = scale / base
+        local minimum = math.min(1, FitBounds(route, sw, sh - CONTROL_SPACE) / base)
+        local zoom = math.max(minimum, math.min(10, auto + userZoomOffset))
+        userZoomOffset = zoom - auto
+        local atMinimum = zoom == minimum
+        if atMinimum then
+            focus, whole = route, true
+            userPanOffsetX, userPanOffsetY = 0, 0
+        end
+        scale, w, h, left, top, x, y = FitAroundControls(sw, sh, base * zoom, route, focus, whole, atMinimum)
+    end
+    SetCamera(sw, sh, base, scale / base, w, h, left, top, x, y)
+end
 
-    local baseZoom = math.min(sw / (diffX * baseScale), sh / (diffY * baseScale))
-    local zoomScale = baseZoom + userZoomOffset
-    if zoomScale < 0.5 then zoomScale = 0.5 end
-    if zoomScale > 10 then zoomScale = 10 end
-    userZoomOffset = zoomScale - baseZoom
-
-    mapPanel:SetScale(zoomScale)
-
-    local centerX = (minX + maxX) / 2 * baseScale
-    local centerY = -(minY + maxY) / 2 * baseScale
-
-    local scrollH = centerX - sw / (2 * zoomScale) + userPanOffsetX
-    local scrollV = centerY - sh / (2 * zoomScale) + userPanOffsetY
-
-    -- Clamp
-    local maxScrollH = math.max(0, (panelW * zoomScale - panelW) / zoomScale)
-    local maxScrollV = math.max(0, (panelH * zoomScale - panelH) / zoomScale)
-    if scrollH < 0 then scrollH = 0 end
-    if scrollH > maxScrollH then scrollH = maxScrollH end
-    if scrollV < 0 then scrollV = 0 end
-    if scrollV > maxScrollV then scrollV = maxScrollV end
-
-    scrollFrame:SetHorizontalScroll(scrollH)
-    scrollFrame:SetVerticalScroll(scrollV)
+local function ZoomToRoute(fullRoute, skipZoom)
+    local sw, sh = scrollFrame:GetSize()
+    if sw <= 0 or sh <= 0 then return end
+    -- An edit may change the pack bounds. Keep a manually positioned view
+    -- still until the player resets the camera or changes pulls.
+    if skipZoom and (not fullRoute or fitWholeRoute or userZoomOffset ~= 0
+        or userPanOffsetX ~= 0 or userPanOffsetY ~= 0) then return end
+    local pull = Bounds(H.currentPullIdx, H.currentPullIdx)
+    if fullRoute then
+        ZoomToFullRoute(sw, sh, pull)
+    else
+        ZoomToPull(sw, sh, pull)
+    end
 end
 
 ------------------------------------------------------------------------
 -- Blip rendering
 ------------------------------------------------------------------------
 local function SetupBlip(blip, cp, baseScale, sz, overlayR, overlayG, overlayB, overlayA)
+    blip.offRoute = false
+    blip:SetAlpha(1)
     blip:SetSize(sz, sz)
     blip.ring:SetSize(sz * 1.28, sz * 1.28)
 
     -- Portrait
-    if cp.displayId then
-        SetPortraitTextureFromCreatureDisplayID(blip.portrait, cp.displayId)
-    else
-        blip.portrait:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMaskSmall")
+    if blip.displayId ~= cp.displayId or not cp.displayId then
+        blip.displayId = cp.displayId
+        if not cp.displayId or not pcall(SetPortraitTextureFromCreatureDisplayID, blip.portrait, cp.displayId) then
+            blip.portrait:SetTexture("Interface\\Icons\\INV_Misc_QuestionMark")
+        end
     end
     blip.portrait:SetVertexColor(1, 1, 1, 1)
 
@@ -1035,7 +896,7 @@ local function SetupBlip(blip, cp, baseScale, sz, overlayR, overlayG, overlayB, 
     blip:Show()
 end
 
-UpdateBlips = function()
+local function UpdateBlips()
     HideAllBlips()
     if not H.pulls or not H.currentPullIdx then return end
     local pull = H.pulls[H.currentPullIdx]
@@ -1070,7 +931,7 @@ UpdateBlips = function()
 
     local idx = 0
 
-    -- 1) Surrounding mobs: nearby clones on this sublevel NOT in current pull — red overlay
+    -- 1) Surrounding Mobs: nearby clones on this sublevel NOT in current pull — red overlay
     local showSurround = H.db.mapShowSurround ~= false
     local allClones = H.allClonePositions and H.allClonePositions[currentSublevel]
     if showSurround and allClones and minX then
@@ -1111,7 +972,7 @@ end
 ------------------------------------------------------------------------
 -- Full route blip rendering — all pulls at once
 ------------------------------------------------------------------------
-UpdateFullRouteBlips = function()
+local function UpdateFullRouteBlips()
     HideAllBlips()
     if not H.allClonePositions then return end
 
@@ -1148,10 +1009,13 @@ UpdateFullRouteBlips = function()
         if pIdx then
             -- Part of a pull: full brightness portrait
             SetupBlip(blip, cp, baseScale, sz, 0, 0, 0, 0)
-            blip:SetFrameLevel(mapPanel:GetFrameLevel() + 3)
+            blip:SetFrameLevel(mapPanel:GetFrameLevel() + (pIdx == H.currentPullIdx and 5 or 3))
         else
-            -- Not in any pull: grey out
+            -- Keep unplanned enemies available for edits without obscuring
+            -- the numbered route. Hover restores the full portrait.
             SetupBlip(blip, cp, baseScale, sz, 0.3, 0.3, 0.3, 0.6)
+            blip.offRoute = true
+            blip:SetAlpha(OFF_ROUTE_ALPHA)
             blip:SetFrameLevel(mapPanel:GetFrameLevel() + 1)
         end
         blip.isSurrounding = false
@@ -1163,7 +1027,7 @@ end
 ------------------------------------------------------------------------
 -- Full route pull number labels
 ------------------------------------------------------------------------
-UpdateFullRouteLabels = function()
+local function UpdateFullRouteLabels()
     HideAllLabels()
     if not H.pulls or #H.pulls == 0 then return end
 
@@ -1190,15 +1054,12 @@ UpdateFullRouteLabels = function()
                 local isCurrent = (pullIdx == H.currentPullIdx)
                 local isCompleted = pull.completed
 
-                local fontSize
-                if isCurrent then
-                    fontSize = 18 / zoomScale
-                else
-                    fontSize = 12 / zoomScale
-                end
-                fontSize = math.max(fontSize, 6)
-                fontSize = math.min(fontSize, 40)
-                lf.text:SetFont(FONT, fontSize, "OUTLINE")
+                -- Counter-scale the frame so wheel zoom cannot turn a pull
+                -- number into a large overlay covering the entire pack.
+                local scale = baseScale * zoomScale
+                local fontSize = math.max(isCurrent and 18 or 12, math.min(20, 20 * scale))
+                lf:SetScale(1 / zoomScale)
+                UI.Font(lf.text, fontSize)
 
                 -- Gold text, dimmed for completed
                 if isCompleted then
@@ -1210,9 +1071,10 @@ UpdateFullRouteLabels = function()
                 end
 
                 lf.text:SetText(tostring(pullIdx))
-                lf:SetSize(math.max(fontSize * 2, 16) / zoomScale, math.max(fontSize * 1.4, 12) / zoomScale)
+                lf:SetFrameLevel(mapPanel:GetFrameLevel() + (isCurrent and 21 or 20))
+                lf:SetSize(fontSize * 2, fontSize * 1.4)
                 lf:ClearAllPoints()
-                lf:SetPoint("CENTER", tiles4[1], "TOPLEFT", cx * baseScale, cy * baseScale)
+                lf:SetPoint("CENTER", tiles4[1], "TOPLEFT", cx * scale, cy * scale)
                 lf:SetAlpha(1)
                 lf:Show()
             end
@@ -1225,79 +1087,37 @@ end
 ------------------------------------------------------------------------
 -- Map control buttons (bottom-right overlay on the map area)
 ------------------------------------------------------------------------
-local BTN_SZ = 22
-local BTN_GAP = 2
-
--- Container frame anchored to bottom-right of the map, above resize handle
 local controlBar = CreateFrame("Frame", nil, mf)
-controlBar:SetSize(3 * BTN_SZ + 2 * BTN_GAP, BTN_SZ)
-controlBar:SetPoint("BOTTOMRIGHT", -4, 8)
-controlBar:SetFrameLevel(mf:GetFrameLevel() + 8) -- above map, below resize
+controlBar:SetSize(CONTROL_W, BTN_SZ)
+controlBar:SetPoint("BOTTOMRIGHT", -CONTROL_RIGHT, 4)
+controlBar:SetFrameLevel(mf:GetFrameLevel() + 30)
+local controlBg = controlBar:CreateTexture(nil, "BACKGROUND")
+controlBg:SetAllPoints()
+controlBg:SetColorTexture(0.035, 0.04, 0.055, 0.88)
 
--- Helper: create a small icon button with highlight
-local function MapIconBtn(parent)
-    local b = CreateFrame("Button", nil, parent)
-    b:SetSize(BTN_SZ, BTN_SZ)
-    b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-    b:GetHighlightTexture():SetAlpha(0.3)
-    return b
-end
-
--- Zoom + (green arrow pointing up)
-local zoomInBtn = MapIconBtn(controlBar)
-zoomInBtn:SetPoint("RIGHT", controlBar, "RIGHT", 0, 0)
-local zoomInTex = zoomInBtn:CreateTexture(nil, "ARTWORK")
-zoomInTex:SetSize(14, 14)
-zoomInTex:SetPoint("CENTER")
-zoomInTex:SetAtlas("UI-HUD-Minimap-Zoom-In", false)
-zoomInBtn:SetScript("OnClick", function()
+local zoomInBtn = UI.Button(controlBar, "plus", L["Zoom in"], function()
     userZoomOffset = userZoomOffset + 0.3
-    if UpdateMapPopout then UpdateMapPopout() end
-end)
-zoomInBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:SetText(L["Zoom in"], 1, 1, 1)
-    GameTooltip:Show()
-end)
-zoomInBtn:SetScript("OnLeave", GameTooltip_Hide)
-
--- Zoom - (green arrow pointing down)
-local zoomOutBtn = MapIconBtn(controlBar)
-zoomOutBtn:SetPoint("RIGHT", zoomInBtn, "LEFT", -BTN_GAP, 0)
-local zoomOutTex = zoomOutBtn:CreateTexture(nil, "ARTWORK")
-zoomOutTex:SetSize(14, 14)
-zoomOutTex:SetPoint("CENTER")
-zoomOutTex:SetAtlas("UI-HUD-Minimap-Zoom-Out", false)
-zoomOutBtn:SetScript("OnClick", function()
+    UpdateMapPopout()
+end, BTN_SZ)
+zoomInBtn:SetPoint("RIGHT")
+local zoomOutBtn = UI.Button(controlBar, "minus", L["Zoom out"], function()
     userZoomOffset = userZoomOffset - 0.3
-    if UpdateMapPopout then UpdateMapPopout() end
-end)
-zoomOutBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:SetText(L["Zoom out"], 1, 1, 1)
-    GameTooltip:Show()
-end)
-zoomOutBtn:SetScript("OnLeave", GameTooltip_Hide)
-
--- Reset view (green cross icon)
-local resetBtn = MapIconBtn(controlBar)
+    UpdateMapPopout()
+end, BTN_SZ)
+zoomOutBtn:SetPoint("RIGHT", zoomInBtn, "LEFT", -BTN_GAP, 0)
+local resetBtn = UI.Button(controlBar, "fit", function(tip)
+    tip:SetText(L["Reset view"])
+    if H.db.mapFullRoute then
+        tip:AddLine(L["Right-click to fit all pulls on this floor."], 0.8, 0.8, 0.8)
+    end
+end, function(_, mouse)
+    ResetView()
+    fitWholeRoute = H.db.mapFullRoute and mouse == "RightButton"
+    UpdateMapPopout()
+end, BTN_SZ)
+resetBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 resetBtn:SetPoint("RIGHT", zoomOutBtn, "LEFT", -BTN_GAP, 0)
-local resetTex = resetBtn:CreateTexture(nil, "ARTWORK")
-resetTex:SetSize(14, 14)
-resetTex:SetPoint("CENTER")
-resetTex:SetAtlas("UI-RefreshButton", false)
-resetBtn:SetScript("OnClick", function()
-    userZoomOffset = 0
-    userPanOffsetX = 0
-    userPanOffsetY = 0
-    if UpdateMapPopout then UpdateMapPopout() end
-end)
-resetBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:SetText(L["Reset view"], 1, 1, 1)
-    GameTooltip:Show()
-end)
-resetBtn:SetScript("OnLeave", GameTooltip_Hide)
+zoomInBtn.tipAnchor, zoomOutBtn.tipAnchor, resetBtn.tipAnchor = "ANCHOR_TOP", "ANCHOR_TOP", "ANCHOR_TOP"
 
 ------------------------------------------------------------------------
 -- Resize handle (corner grip — adjusts both width and height)
@@ -1306,73 +1126,46 @@ local resizeHandle = CreateFrame("Frame", nil, mf)
 resizeHandle:SetSize(16, 16)
 resizeHandle:SetPoint("BOTTOMRIGHT", 0, 0)
 resizeHandle:EnableMouse(true)
-resizeHandle:SetFrameLevel(mf:GetFrameLevel() + 10)
+resizeHandle:SetFrameLevel(mf:GetFrameLevel() + 30)
 
-local resizeIndicator = resizeHandle:CreateTexture(nil, "OVERLAY")
-resizeIndicator:SetSize(10, 10)
-resizeIndicator:SetPoint("BOTTOMRIGHT", -2, 2)
-resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0.4)
+local resizeIndicator = UI.Glyph(resizeHandle, "resize", 13)
+resizeIndicator:SetVertexColor(0.75, 0.78, 0.85)
+resizeHandle:SetScript("OnEnter", function() resizeIndicator:SetVertexColor(unpack(UI.accent)) end)
+resizeHandle:SetScript("OnLeave", function() resizeIndicator:SetVertexColor(0.75, 0.78, 0.85) end)
 
-resizeHandle:SetScript("OnEnter", function()
-    if not H.db.locked then resizeIndicator:SetColorTexture(0, 0.8, 1, 0.7) end
-end)
-resizeHandle:SetScript("OnLeave", function()
-    if not H.db.locked then resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0.4) end
-end)
-
-local isResizing = false
-resizeHandle:SetScript("OnMouseDown", function(_, btn)
-    if btn == "LeftButton" and not H.db.locked then
-        isResizing = true
-        local es = mf:GetEffectiveScale()
-        local cx, cy = GetCursorPosition()
-        mf.resizeStartX = cx / es
-        mf.resizeStartY = cy / es
-        mf.resizeStartW = mf:GetWidth()
-        mf.resizeStartH = mf:GetHeight()
-    end
-end)
-
-resizeHandle:SetScript("OnMouseUp", function()
-    if isResizing then
-        isResizing = false
-        H.db.mapPopoutSize = { mf:GetWidth(), mf:GetHeight() }
-    end
-end)
-
-resizeHandle:SetScript("OnUpdate", function()
-    if not isResizing then return end
-    local es = mf:GetEffectiveScale()
-    local cx, cy = GetCursorPosition()
-    local curX = cx / es
-    local curY = cy / es
-    local deltaX = curX - mf.resizeStartX
-    local deltaY = mf.resizeStartY - curY
-    local newW = math.max(MIN_SIZE, math.min(mf.resizeStartW + deltaX, MAX_SIZE))
-    local newH = math.max(MIN_SIZE, math.min(mf.resizeStartH + deltaY, MAX_SIZE))
-    mf:SetSize(newW, newH)
-    if H.db.mapFullRoute then
-        ZoomToFullRoute()
-        pcall(UpdateAllOutlines)
-        pcall(UpdateFullRouteBlips)
-        pcall(UpdateFullRouteLabels)
-    else
-        local pull = H.pulls and H.pulls[H.currentPullIdx]
-        if pull then
-            ZoomToPull(pull)
-            UpdateOutlines()
-            UpdateBlips()
-        end
-    end
-end)
-
-------------------------------------------------------------------------
--- Opacity
-------------------------------------------------------------------------
-local function ApplyMapOpacity(alpha)
-    mf:SetBackdropColor(0.04, 0.04, 0.04, 0.95 * alpha)
-    titleBg:SetColorTexture(0.08, 0.08, 0.08, alpha)
+local function Resize(self)
+    local x, y = GetCursorPosition()
+    local scale = mf:GetEffectiveScale()
+    local w = math.max(MIN_SIZE, math.min(self.startW + (x - self.startX) / scale, MAX_SIZE))
+    local h = math.max(MIN_SIZE, math.min(self.startH + (self.startY - y) / scale, MAX_SIZE))
+    if w == mf:GetWidth() and h == mf:GetHeight() then return end
+    mf:SetSize(w, h)
+    UpdateMapPopout()
 end
+resizeHandle:SetScript("OnMouseDown", function(self, mouse)
+    if mouse ~= "LeftButton" or H.db.locked then return end
+    UI.PinForResize(mf, "mapPopoutPoint")
+    self.startX, self.startY = GetCursorPosition()
+    self.startW, self.startH = mf:GetSize()
+    self:SetScript("OnUpdate", Resize)
+end)
+resizeHandle:SetScript("OnMouseUp", function(self)
+    if not self:GetScript("OnUpdate") then return end
+    self:SetScript("OnUpdate", nil)
+    H.db.mapPopoutSize = { mf:GetSize() }
+    if H.RefreshSettings then H:RefreshSettings() end
+end)
+resizeHandle:SetScript("OnHide", function(self) self:SetScript("OnUpdate", nil) end)
+
+local function ApplyMapOpacity(alpha)
+    local p, h = UI.panel, UI.header
+    mf:SetBackdropColor(p[1], p[2], p[3], p[4] * alpha)
+    titleBg:SetColorTexture(h[1], h[2], h[3], alpha)
+end
+UI.OnTheme(function()
+    titleText:SetTextColor(unpack(UI.accent))
+    ApplyMapOpacity(H.db.bgAlpha or 1)
+end)
 
 local HOVER_ALPHA = 0.85
 mf:SetScript("OnEnter", function()
@@ -1386,7 +1179,19 @@ end)
 ------------------------------------------------------------------------
 -- Main update
 ------------------------------------------------------------------------
-UpdateMapPopout = function(skipZoom)
+local unavailable = mf:CreateFontString(nil, "OVERLAY")
+UI.Font(unavailable, 11)
+unavailable:SetPoint("CENTER", 0, -6)
+unavailable:SetWidth(134)
+unavailable:SetText(L["Map unavailable in MDT"])
+unavailable:Hide()
+
+-- A scenario update can change forces many times during a single pull. Only
+-- redraw the expensive layers when the actual route, view or styling changed.
+-- Rebuilding the route gives every pull a new table, including after edits.
+local rendered = {}
+mf:HookScript("OnHide", function() rendered.pull = nil end)
+UpdateMapPopout = function(skipZoom, fromGuide)
     if not mf:IsShown() then return end
     if not H.dungeonIdx or not H.pulls or #H.pulls == 0 then
         mf:Hide()
@@ -1398,55 +1203,60 @@ UpdateMapPopout = function(skipZoom)
 
     local isFullRoute = H.db.mapFullRoute
 
-    -- Reset manual zoom/pan when pull changes (only in single-pull mode)
-    if not isFullRoute and lastPullIdx ~= H.currentPullIdx then
-        userZoomOffset = 0
-        userPanOffsetX = 0
-        userPanOffsetY = 0
-        lastPullIdx = H.currentPullIdx
-    elseif isFullRoute then
-        lastPullIdx = H.currentPullIdx
+    if currentDungeonIdx ~= H.dungeonIdx or lastFullRoute ~= isFullRoute
+        or lastPullIdx ~= H.currentPullIdx or lastPreset ~= H._loadedPreset or lastSource ~= pull._source then
+        ResetView()
+        manualFloor = nil
+        skipZoom, fromGuide = false, false
     end
+    lastPullIdx, lastFullRoute = H.currentPullIdx, isFullRoute
+    lastPreset, lastSource = H._loadedPreset, pull._source
 
-    local sublevel = GetPullSublevel(pull)
-
-    if currentDungeonIdx ~= H.dungeonIdx or currentSublevel ~= sublevel then
-        LoadMapTextures(H.dungeonIdx, sublevel)
+    -- Modern MDT only exposes the currently rendered floor's tiles.
+    local value = H._loadedPreset and H._loadedPreset.value
+    local floor = H:IsModernMDT() and type(value) == "table" and value.currentSublevel
+    local sublevel = floor or manualFloor or GetPullSublevel(pull)
+    UpdateTitle()
+    local top = TITLE_H + warning:Refresh(not MDTHelperGuide:IsShown(), TITLE_H + 1)
+    if top ~= mapTop then
+        mapTop = top
+        scrollFrame:SetPoint("TOPLEFT", 0, -mapTop)
+        skipZoom = false
     end
-
-    if isFullRoute then
-        titleText:SetText(string.format(L["Route - Pull %d / %d"], H.currentPullIdx, #H.pulls))
-    else
-        titleText:SetText(string.format(L["Pull %d / %d"], H.currentPullIdx, #H.pulls))
-    end
-    UpdateSurroundBtnColor()
-    UpdateFullRouteBtnColor()
-    UpdateSublevelButtons(H.dungeonIdx)
-
-    mf:SetMovable(not H.db.locked)
-    resizeHandle:EnableMouse(not H.db.locked)
-    if H.db.locked then
-        resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0)
-    else
-        resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0.4)
-    end
-
+    resizeHandle:SetShown(not H.db.locked)
     ApplyMapOpacity(H.db.bgAlpha or 1)
+    if currentDungeonIdx ~= H.dungeonIdx or currentSublevel ~= sublevel then
+        ResetView()
+        local loaded = LoadMapTextures(H.dungeonIdx, sublevel)
+        unavailable:SetShown(not loaded)
+        controlBar:SetShown(loaded)
+        if not loaded then
+            HideAllBlips()
+            HideAllLabels()
+            ReleaseOutlines()
+            for _, button in ipairs(sublevelButtons) do button:Hide() end
+            return
+        end
+        skipZoom, fromGuide = false, false
+    end
+    local w, h = scrollFrame:GetSize()
+    local completed = isFullRoute and H:GetCompletedCount() or 0
+    if fromGuide and rendered.pull == pull and rendered.floor == currentSublevel
+        and rendered.full == isFullRoute and rendered.nearby == H.db.mapShowSurround
+        and rendered.completed == completed and rendered.theme == UI.accent
+        and rendered.w == w and rendered.h == h and rendered.top == mapTop then return end
+    rendered.pull, rendered.floor, rendered.completed = pull, currentSublevel, completed
+    rendered.full, rendered.nearby, rendered.theme = isFullRoute, H.db.mapShowSurround, UI.accent
+    rendered.w, rendered.h, rendered.top = w, h, mapTop
+    UpdateSublevelButtons(H.dungeonIdx)
+    ZoomToRoute(isFullRoute, skipZoom)
 
     if isFullRoute then
-        -- skipZoom: re-render in place (e.g. after editing a pull) so the
-        -- camera doesn't jump when the pull's bounding box changes.
-        if not skipZoom then ZoomToFullRoute() end
-        -- pcall each step so one failure doesn't block the rest
-        local ok, err = pcall(UpdateAllOutlines)
-        if not ok then print("|cffff0000MDTHelper map outlines error:|r " .. tostring(err)) end
-        ok, err = pcall(UpdateFullRouteBlips)
-        if not ok then print("|cffff0000MDTHelper map blips error:|r " .. tostring(err)) end
-        ok, err = pcall(UpdateFullRouteLabels)
-        if not ok then print("|cffff0000MDTHelper map labels error:|r " .. tostring(err)) end
+        UpdateAllOutlines()
+        UpdateFullRouteBlips()
+        UpdateFullRouteLabels()
     else
         HideAllLabels()
-        if not skipZoom then ZoomToPull(pull) end
         UpdateOutlines()
         UpdateBlips()
     end
@@ -1456,25 +1266,28 @@ end
 -- Toggle
 ------------------------------------------------------------------------
 function H:ToggleMapPopout()
-    if mf:IsShown() then
-        mf:Hide()
+    if mf:IsShown() or (self.db.mapPopout and self._modernMDTLoading) then
         self.db.mapPopout = false
-        print(L["|cff00ccffMDTHelper|r: Map popout hidden"])
+        mf:Hide()
+    elseif not self.db.enabled then
+        print("|cff00ccffMDTHelper|r: " .. L["Enable the overlay in settings or with /mdth first."])
+        return
     else
-        -- Build route from MDT if no pulls loaded (works outside dungeons)
-        if not self.pulls or #self.pulls == 0 then
-            self:SyncMDTDungeon()
-            self:BuildRoute()
+        self:PrepareMapRoute()
+        if self._modernMDTLoading then
+            -- Retain the player's request until the lazy UI supplies the
+            -- route. A second click cancels opening without stopping MDT.
+            self.db.mapPopout = true
+            print("|cff00ccffMDTHelper|r: " .. L["Loading the MDT route…"])
+            return
         end
-        if not self.pulls or #self.pulls == 0 then
+        if #self.pulls == 0 then
             print(L["|cff00ccffMDTHelper|r: No route loaded in MDT"])
             return
         end
         self.db.mapPopout = true
-        mf:Show()
-        UpdateMapPopout()
-        print(L["|cff00ccffMDTHelper|r: Map popout shown"])
     end
+    self:UpdateUI()
 end
 
 ------------------------------------------------------------------------
@@ -1487,7 +1300,7 @@ hooksecurefunc(H, "_DoUpdateUI", function()
     H._editingPull = nil
     if H.db.enabled and H.db.mapPopout and H.pulls and #H.pulls > 0 then
         if not mf:IsShown() then mf:Show() end
-        UpdateMapPopout(skipZoom)
+        UpdateMapPopout(skipZoom, true)
     elseif mf:IsShown() then
         mf:Hide()
     end
@@ -1496,6 +1309,11 @@ end)
 ------------------------------------------------------------------------
 -- Expose update for external callers (e.g. Settings sliders)
 ------------------------------------------------------------------------
+function H:ResetMapView()
+    ResetView()
+    UpdateMapPopout()
+end
+
 function H:RefreshMapPopout(skipZoom)
     if UpdateMapPopout then UpdateMapPopout(skipZoom) end
 end
@@ -1506,11 +1324,7 @@ end
 local initFrame = CreateFrame("Frame")
 initFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
 initFrame:SetScript("OnEvent", function(self)
-    if H.db.mapPopoutPoint then
-        local p = H.db.mapPopoutPoint
-        mf:ClearAllPoints()
-        mf:SetPoint(p[1], UIParent, p[2], p[3], p[4])
-    end
+    UI.Place(mf, "mapPopoutPoint")
     if H.db.mapPopoutSize then
         mf:SetSize(H.db.mapPopoutSize[1], H.db.mapPopoutSize[2])
     end

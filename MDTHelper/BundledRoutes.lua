@@ -48,44 +48,39 @@ local routes = {
     },
 }
 
-local MDT2_PREFIX = "!~MDT2~"
-
-local function DecodeRoute(encoded)
-    local legacy = rawget(_G, "MDT")
-    if legacy and legacy.StringToTable then
-        local ok, preset = pcall(legacy.StringToTable, legacy, encoded, true)
-        return ok and preset or nil
-    end
-
-    if type(encoded) ~= "string" or encoded:sub(1, #MDT2_PREFIX) ~= MDT2_PREFIX then return nil end
-    if not C_EncodingUtil or not Enum or not Enum.CompressionMethod then return nil end
-
-    local ok, preset = pcall(function()
-        local decoded = C_EncodingUtil.DecodeBase64(encoded:sub(#MDT2_PREFIX + 1))
-        if not decoded then return nil end
-        local decompressed = C_EncodingUtil.DecompressString(decoded, Enum.CompressionMethod.Deflate)
-        if not decompressed then return nil end
-        return C_EncodingUtil.DeserializeCBOR(decompressed)
-    end)
-    return ok and preset or nil
+-- Only previous MDT versions distinguish printable strings from chat.
+local function DecodeRoute(route)
+    local preset = H:DecodeMDTPreset(route.encoded, true)
+    if preset then route.uid = preset.uid or false end
+    return preset
 end
 
-local function IsValidPreset(preset, expectedDungeonIdx)
-    return type(preset) == "table"
-        and type(preset.text) == "string"
-        and type(preset.value) == "table"
-        and preset.value.currentDungeonIdx == expectedDungeonIdx
-        and type(preset.value.pulls) == "table"
-end
-
-local function AlreadyPresent(presets, preset, seedID)
-    for _, existing in pairs(presets) do
-        if type(existing) == "table" then
-            if existing.mdtHelperSeedID == seedID then return true end
-            if preset.uid and existing.uid == preset.uid then return true end
+local function FindExisting(presets, route)
+    -- MDT copies addon fields when duplicating a route but clears its UID.
+    -- Prefer the original export UID so a player's copy remains independent.
+    if route.uid == nil then return end
+    for idx, existing in ipairs(presets) do
+        if type(existing) == "table" and type(existing.value) == "table"
+            and ((route.uid and existing.uid == route.uid)
+                or (not route.uid and existing.mdtHelperSeedID == route.id)) then
+            return idx
         end
     end
-    return false
+end
+
+local function RecoverSelection(db, dungeonIdx)
+    local presets = db.presets[dungeonIdx]
+    local selected = presets[db.currentPreset[dungeonIdx]]
+    if not selected or selected.value ~= 0 then return end
+    -- A selected <New Preset> makes MDT 6.3.35's NormalizeCurrentPreset
+    -- replace this dungeon's entire list. Preserve the placeholder at the
+    -- end of the list and select the first real route in this rare state.
+    for idx, preset in ipairs(presets) do
+        if type(preset) == "table" and type(preset.value) == "table" then
+            db.currentPreset[dungeonIdx] = idx
+            return
+        end
+    end
 end
 
 local function InsertWithoutSelecting(db, dungeonIdx, preset)
@@ -106,10 +101,6 @@ local function InsertWithoutSelecting(db, dungeonIdx, preset)
     if presets[#presets] and presets[#presets].value == 0 then insertAt = #presets end
     table.insert(presets, insertAt, preset)
 
-    -- Preserve the selected preset even in the unusual case where MDT's
-    -- <New Preset> sentinel was selected.
-    local selected = db.currentPreset and db.currentPreset[dungeonIdx]
-    if selected and selected >= insertAt then db.currentPreset[dungeonIdx] = selected + 1 end
     return true
 end
 
@@ -117,18 +108,8 @@ local function FindBundledRoutePreset(db, route)
     local presets = db.presets and db.presets[route.dungeonIdx]
     if type(presets) ~= "table" then return nil end
 
-    local bundledPreset = DecodeRoute(route.encoded)
-    if not IsValidPreset(bundledPreset, route.dungeonIdx) then return nil end
-
-    for presetIdx, preset in ipairs(presets) do
-        if type(preset) == "table" and preset.value ~= 0 then
-            if preset.mdtHelperSeedID == route.id
-                or (bundledPreset.uid and preset.uid == bundledPreset.uid) then
-                return presetIdx
-            end
-        end
-    end
-    return nil
+    if route.uid == nil then DecodeRoute(route) end
+    return FindExisting(presets, route)
 end
 
 local function HasRoutedEnemies(preset)
@@ -191,7 +172,7 @@ end
 function H:SeedBundledRoutes(force, silent)
     if not self.db then return false end
     if self._bundledImportPending and not force then return false end
-    self.db.bundledRouteSeeds = self.db.bundledRouteSeeds or {}
+    if type(self.db.bundledRouteSeeds) ~= "table" then self.db.bundledRouteSeeds = {} end
 
     local mdtDB = self:GetMDTDB()
     if not mdtDB or type(mdtDB.presets) ~= "table"
@@ -200,16 +181,27 @@ function H:SeedBundledRoutes(force, silent)
     local added, present, unavailable = 0, 0, 0
     for _, route in ipairs(routes) do
         if force or not self.db.bundledRouteSeeds[route.id] then
-            local preset = DecodeRoute(route.encoded)
-            local dungeonPresets = mdtDB.presets[route.dungeonIdx]
-            if IsValidPreset(preset, route.dungeonIdx) and type(dungeonPresets) == "table" then
-                if not AlreadyPresent(dungeonPresets, preset, route.id) then
-                    preset.mdtHelperSeedID = route.id
-                    if InsertWithoutSelecting(mdtDB, route.dungeonIdx, preset) then added = added + 1 end
-                else
-                    present = present + 1
+            -- During a delayed load only revisit missing dungeons. Keep a
+            -- UID, never a shared copy of the user's mutable preset.
+            local presets = mdtDB.presets[route.dungeonIdx]
+            local presentIndex, preset
+            if type(presets) == "table" then
+                RecoverSelection(mdtDB, route.dungeonIdx)
+                presentIndex = FindExisting(presets, route)
+                if not presentIndex then
+                    preset = DecodeRoute(route)
+                    presentIndex = FindExisting(presets, route)
                 end
+            end
+            if presentIndex then
+                present = present + 1
                 self.db.bundledRouteSeeds[route.id] = true
+            elseif self:IsValidRoute(preset) and preset.value.currentDungeonIdx == route.dungeonIdx then
+                preset.mdtHelperSeedID = route.id
+                if InsertWithoutSelecting(mdtDB, route.dungeonIdx, preset) then
+                    added = added + 1
+                    self.db.bundledRouteSeeds[route.id] = true
+                end
             else
                 unavailable = unavailable + 1
             end

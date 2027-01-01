@@ -1,11 +1,12 @@
 local H = MDTHelper
-local L = H.L
+local L, UI = H.L, H.UI
 
 ------------------------------------------------------------------------
 -- Config
 ------------------------------------------------------------------------
 local WIDTH = 240
-local FONT = STANDARD_TEXT_FONT
+local HEADER_H, BAR_H = 26, 14
+local LIST_TOP, MINI_TOP = HEADER_H + BAR_H + 6, HEADER_H + 2
 local ROW_H = 26
 local MOB_ROW_H = 28
 local EXPANDED_TITLE_H = 4
@@ -42,7 +43,9 @@ local function RegisterBg(frame, r, g, b, a)
 end
 
 local function RegisterTex(tex, r, g, b, a)
-    bgTextures[#bgTextures + 1] = { tex = tex, r = r, g = g, b = b, a = a }
+    local color = { tex = tex, r = r, g = g, b = b, a = a }
+    bgTextures[#bgTextures + 1] = color
+    return color
 end
 
 local function ApplyOpacity(alpha)
@@ -55,7 +58,7 @@ function H:ApplyOpacity(alpha) ApplyOpacity(alpha) end
 
 local function Text(parent, size, justify)
     local fs = parent:CreateFontString(nil, "OVERLAY")
-    fs:SetFont(FONT, size, "OUTLINE")
+    UI.Font(fs, size)
     fs:SetJustifyH(justify or "LEFT")
     fs:SetTextColor(1, 1, 1)
     return fs
@@ -76,6 +79,8 @@ end
 -- Safe portrait setter
 ------------------------------------------------------------------------
 local function SetPortrait(texture, displayId)
+    if texture.lastDisplayID and texture.lastDisplayID == displayId then return end
+    texture.lastDisplayID = displayId
     if displayId then
         local ok = pcall(SetPortraitTextureFromCreatureDisplayID, texture, displayId)
         if not ok then
@@ -91,166 +96,84 @@ end
 ------------------------------------------------------------------------
 local f = CreateFrame("Frame", "MDTHelperGuide", UIParent)
 f:SetSize(WIDTH, 300)
-f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", UIParent:GetWidth() - WIDTH - 20, -200)
+UI.Place(f, "framePoint")
 f:SetFrameStrata("MEDIUM")
 f:EnableMouse(true)
+UI.Draggable(f, f, "framePoint")
 f:Hide()
-Bg(f, 0.04, 0.04, 0.04, 0.92)
-RegisterBg(f, 0.04, 0.04, 0.04, 0.92)
-
-do
-    local isDragging = false
-    local dragStartX, dragStartY, frameStartX, frameStartY
-
-    f:SetScript("OnMouseDown", function(self, btn)
-        if btn == "LeftButton" and not H.db.locked then
-            isDragging = true
-            local es = self:GetEffectiveScale()
-            dragStartX, dragStartY = GetCursorPosition()
-            dragStartX = dragStartX / es
-            dragStartY = dragStartY / es
-            -- Read current TOPLEFT offset
-            local _, _, _, ox, oy = self:GetPoint()
-            frameStartX = ox or 0
-            frameStartY = oy or 0
-        end
-    end)
-
-    f:SetScript("OnMouseUp", function(self)
-        if not isDragging then return end
-        isDragging = false
-        local _, _, _, x, y = self:GetPoint()
-        H.db.framePoint = { "TOPLEFT", "TOPLEFT", x, y }
-    end)
-
-    local dragUpdate = CreateFrame("Frame")
-    dragUpdate:SetScript("OnUpdate", function()
-        if not isDragging then return end
-        local es = f:GetEffectiveScale()
-        local cx, cy = GetCursorPosition()
-        cx = cx / es
-        cy = cy / es
-        local dx = cx - dragStartX
-        local dy = cy - dragStartY
-        f:ClearAllPoints()
-        f:SetPoint("TOPLEFT", UIParent, "TOPLEFT", frameStartX + dx, frameStartY + dy)
-    end)
-end
+Bg(f, unpack(UI.panel))
+RegisterBg(f, unpack(UI.panel))
 
 ------------------------------------------------------------------------
--- Header: "Pull 3/12" with nav buttons
+-- Header. Reserve the middle for the pull count at every UI scale.
 ------------------------------------------------------------------------
 local headerBg = CreateFrame("Frame", nil, f)
-headerBg:SetSize(WIDTH, 24)
-headerBg:SetPoint("TOPLEFT", 0, 0)
-Bg(headerBg, 0.08, 0.08, 0.08, 1)
-RegisterBg(headerBg, 0.08, 0.08, 0.08, 1)
+headerBg:SetSize(WIDTH, HEADER_H)
+headerBg:SetPoint("TOPLEFT")
+Bg(headerBg, 0, 0, 0, 1)
+RegisterBg(headerBg, 0, 0, 0, 1)
+
+local shareBtn = UI.Button(headerBg, "share", function(tip)
+    tip:SetText(L["Share Route"], unpack(UI.accent))
+    tip:AddLine(L["Left-click: Send to group"], 0.85, 0.85, 0.85)
+    tip:AddLine(L["Right-click: Copy export string"], 0.85, 0.85, 0.85)
+end, function(_, mouse)
+    if mouse == "RightButton" then H:CopyRouteString() else H:ShareRoute() end
+end)
+shareBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+shareBtn:SetPoint("LEFT", 2, 0)
+
+local mapBtn = UI.Button(headerBg, "map", L["Toggle dungeon map overlay"], function()
+    H:ToggleMapPopout()
+end)
+mapBtn:SetPoint("LEFT", shareBtn, "RIGHT")
+
+local autoBtn = UI.Button(headerBg, "play", function(tip)
+    local state = H.db.autoAdvance and L["|cff00ff00ON|r"] or L["|cffff4444OFF|r"]
+    tip:SetText(L["Auto-Advance: "] .. state, unpack(UI.accent))
+    tip:AddLine(L["Toggle automatic pull tracking. Disable when going off route, then use previous/next to navigate manually."], 0.85, 0.85, 0.85, true)
+end, function()
+    H:SetAutoAdvance(not H.db.autoAdvance)
+    if H.RefreshSettings then H:RefreshSettings() end
+end)
+autoBtn:SetPoint("LEFT", mapBtn, "RIGHT")
+
+local ShowDungeonDropdown
+local dungeonSelBtn = UI.Button(headerBg, "pin", function(tip)
+    local name = H:GetCurrentDungeonName() or L["Unknown"]
+    local mode = H.db.dungeonOverride and L["|cffff8800Manual|r"] or L["|cff00ff00Auto|r"]
+    tip:SetText(L["Dungeon: "] .. name, unpack(UI.accent))
+    tip:AddLine(L["Mode: "] .. mode, 0.85, 0.85, 0.85)
+    tip:AddLine(L["Click to select dungeon"], 0.85, 0.85, 0.85)
+end, function() ShowDungeonDropdown() end)
+dungeonSelBtn:SetPoint("LEFT", autoBtn, "RIGHT")
+
+local nextBtn = UI.Button(headerBg, "next", L["Next Pull"], function() H:AdvancePull() end)
+nextBtn:SetPoint("RIGHT", -2, 0)
+local prevBtn = UI.Button(headerBg, "prev", L["Previous Pull"], function() H:RetreatPull() end)
+prevBtn:SetPoint("RIGHT", nextBtn, "LEFT")
+local minBtn = UI.Button(headerBg, "collapse", function(tip)
+    tip:SetText(H.db.minimized and L["Expand guide"] or L["Minimize guide"], unpack(UI.accent))
+    tip:AddLine(H.db.minimized and L["Show all pulls and the forces bar"] or L["Show the current and next pull only"], 0.85, 0.85, 0.85)
+end, function()
+    H.db.minimized = not H.db.minimized
+    H:UpdateUI()
+    if H.RefreshSettings then H:RefreshSettings() end
+end)
+minBtn:SetPoint("RIGHT", prevBtn, "LEFT")
+local settingsBtn = UI.Button(headerBg, "settings", L["Settings"], function() H:ToggleSettings() end)
+settingsBtn:SetPoint("RIGHT", minBtn, "LEFT")
 
 local headerText = Text(headerBg, 11, "CENTER")
-headerText:SetPoint("CENTER")
-headerText:SetTextColor(0, 0.8, 1)
-
-local NAV_SZ = 16
-local ICON_SZ = 12
-
--- Helper: create a small icon button with highlight
-local function IconBtn(parent)
-    local b = CreateFrame("Button", nil, parent)
-    b:SetSize(NAV_SZ, NAV_SZ)
-    b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
-    b:GetHighlightTexture():SetAlpha(0.3)
-    return b
-end
-
--- Helper: add a centered atlas icon to a button
-local function SetBtnAtlas(btn, atlas, sz)
-    local t = btn:CreateTexture(nil, "ARTWORK")
-    t:SetSize(sz or ICON_SZ, sz or ICON_SZ)
-    t:SetPoint("CENTER")
-    t:SetAtlas(atlas, false)
-    btn._icon = t
-    return t
-end
-
--- Helper: add a centered texture icon to a button
-local function SetBtnTexture(btn, path, sz)
-    local t = btn:CreateTexture(nil, "ARTWORK")
-    t:SetSize(sz or ICON_SZ, sz or ICON_SZ)
-    t:SetPoint("CENTER")
-    t:SetTexture(path)
-    btn._icon = t
-    return t
-end
-
--- Share button (chat bubble icon)
-local shareBtn = IconBtn(headerBg)
-shareBtn:SetPoint("TOPLEFT", headerBg, "TOPLEFT", 4, -3)
-SetBtnTexture(shareBtn, "Interface\\GossipFrame\\ChatBubbleGossipIcon", 14)
-shareBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-shareBtn:SetScript("OnEnter", function(s)
-    GameTooltip:SetOwner(s, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(L["Share Route"], 0, 0.8, 1)
-    GameTooltip:AddLine(L["Left-click: Send to group"], 0.7, 0.7, 0.7)
-    GameTooltip:AddLine(L["Right-click: Copy export string"], 0.7, 0.7, 0.7)
-    GameTooltip:Show()
-end)
-shareBtn:SetScript("OnLeave", GameTooltip_Hide)
-shareBtn:SetScript("OnClick", function(_, btn)
-    if btn == "LeftButton" then
-        H:ShareRoute()
-    elseif btn == "RightButton" then
-        H:CopyRouteString()
-    end
-end)
-
--- Map popout button (minimap tracking icon)
-local mapBtn = IconBtn(headerBg)
-mapBtn:SetPoint("LEFT", shareBtn, "RIGHT", 2, 0)
-SetBtnAtlas(mapBtn, "poi-islands-table", 14)
-mapBtn:SetScript("OnEnter", function(s)
-    GameTooltip:SetOwner(s, "ANCHOR_BOTTOM")
-    GameTooltip:SetText(L["Map Popout"], 0, 0.8, 1)
-    GameTooltip:AddLine(L["Toggle dungeon map overlay"], 0.7, 0.7, 0.7)
-    GameTooltip:Show()
-end)
-mapBtn:SetScript("OnLeave", GameTooltip_Hide)
-mapBtn:SetScript("OnClick", function()
-    if H.ToggleMapPopout then H:ToggleMapPopout() end
-end)
-
--- Auto-advance toggle (green arrow = on, rotated to play-style right arrow)
-local autoBtn = IconBtn(headerBg)
-autoBtn:SetPoint("LEFT", mapBtn, "RIGHT", 2, 0)
-local autoIcon = SetBtnAtlas(autoBtn, "Warfronts-BaseMapIcons-Empty-Heroes-Minimap", 12)
-local function UpdateAutoBtnColor()
-    autoIcon:SetAtlas(H.db.autoAdvance and "Warfronts-BaseMapIcons-Alliance-ConstructionHeroes-Minimap" or "Warfronts-BaseMapIcons-Empty-Heroes-Minimap", false)
-end
-UpdateAutoBtnColor()
-autoBtn:SetScript("OnEnter", function(s)
-    GameTooltip:SetOwner(s, "ANCHOR_BOTTOM")
-    local state = H.db.autoAdvance and L["|cff00ff00ON|r"] or L["|cffff4444OFF|r"]
-    GameTooltip:SetText(L["Auto-Advance: "] .. state, 0, 0.8, 1)
-    GameTooltip:AddLine(L["Toggle automatic pull tracking. Disable when going off route, then use previous/next to navigate manually."], 0.7, 0.7, 0.7, true)
-    GameTooltip:Show()
-end)
-autoBtn:SetScript("OnLeave", GameTooltip_Hide)
-autoBtn:SetScript("OnClick", function()
-    H:SetAutoAdvance(not H.db.autoAdvance)
-    UpdateAutoBtnColor()
-    local state = H.db.autoAdvance and L["enabled"] or L["disabled"]
-    print(L["|cff00ccffMDTHelper|r: Auto-advance "] .. state)
-end)
-
--- Dungeon selector button (dropdown to manually pick dungeon)
-local dungeonSelBtn = IconBtn(headerBg)
-dungeonSelBtn:SetPoint("LEFT", autoBtn, "RIGHT", 2, 0)
-SetBtnTexture(dungeonSelBtn, "Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up", 12)
+headerText:SetPoint("LEFT", dungeonSelBtn, "RIGHT", 1, 0)
+headerText:SetPoint("RIGHT", settingsBtn, "LEFT", -1, 0)
+headerText:SetWordWrap(false)
 
 ------------------------------------------------------------------------
 -- Dungeon dropdown
 ------------------------------------------------------------------------
-local DD_W = 200
-local DD_BTN_H = 20
+local DD_W = WIDTH
+local DD_BTN_H = 24
 local DD_MAX_VISIBLE = 15
 
 -- Full-screen overlay to close dropdown when clicking outside
@@ -278,6 +201,7 @@ tinsert(UISpecialFrames, "MDTHelperDungeonDD")
 ddOverlay:SetScript("OnClick", function() dungeonDD:Hide() end)
 dungeonDD:SetScript("OnShow", function() ddOverlay:Show() end)
 dungeonDD:SetScript("OnHide", function() ddOverlay:Hide() end)
+f:HookScript("OnHide", function() dungeonDD:Hide() end)
 
 -- Scrollable content area
 local ddClip = CreateFrame("Frame", nil, dungeonDD)
@@ -307,15 +231,12 @@ local function MakeDDButton()
     btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
     btn:GetHighlightTexture():SetAlpha(0.2)
 
-    btn.check = btn:CreateFontString(nil, "OVERLAY")
-    btn.check:SetFont(FONT, 8, "OUTLINE")
+    btn.check = UI.Glyph(btn, "check", 13)
+    btn.check:ClearAllPoints()
     btn.check:SetPoint("LEFT", 4, 0)
-    btn.check:SetWidth(10)
-    btn.check:SetTextColor(0, 0.8, 1)
+    btn.label = Text(btn, 11)
+    btn.label:SetPoint("LEFT", 22, 0)
 
-    btn.label = btn:CreateFontString(nil, "OVERLAY")
-    btn.label:SetFont(FONT, 9, "OUTLINE")
-    btn.label:SetPoint("LEFT", 14, 0)
     btn.label:SetPoint("RIGHT", -4, 0)
     btn.label:SetJustifyH("LEFT")
     btn.label:SetWordWrap(false)
@@ -323,16 +244,16 @@ local function MakeDDButton()
     return btn
 end
 
-local function ShowDungeonDropdown()
+ShowDungeonDropdown = function()
+    if dungeonDD:IsShown() then dungeonDD:Hide(); return end
     local list = H:GetDungeonList()
     if #list == 0 then
         print(L["|cff00ccffMDTHelper|r: No dungeon data from MDT"])
         return
     end
 
-    local currentIdx
     local db = H:GetMDTDB()
-    if db then currentIdx = db.currentDungeonIdx end
+    local currentIdx = H.dungeonIdx or (db and db.currentDungeonIdx)
     local isOverride = H.db.dungeonOverride ~= nil
     local totalEntries = #list + 1 -- +1 for "Auto"
 
@@ -346,7 +267,8 @@ local function ShowDungeonDropdown()
     ab:SetPoint("TOPLEFT", 0, 0)
     ab.label:SetText(L["Auto (detect from zone)"])
     ab.label:SetTextColor(0.5, 0.8, 1)
-    ab.check:SetText(not isOverride and ">" or "")
+    ab.check:SetShown(not isOverride)
+    ab.check:SetVertexColor(unpack(UI.accent))
     ab:SetScript("OnClick", function()
         H:SetDungeonOverride(nil)
         dungeonDD:Hide()
@@ -360,9 +282,10 @@ local function ShowDungeonDropdown()
         btn.label:SetText(info.name)
         btn.label:SetTextColor(1, 1, 1)
 
-        local sel = (isOverride and info.idx == H.db.dungeonOverride)
-            or (not isOverride and info.idx == currentIdx)
-        btn.check:SetText(sel and ">" or "")
+        local sel = isOverride and info.idx == H.db.dungeonOverride
+        if not isOverride and info.idx == currentIdx then btn.label:SetTextColor(unpack(UI.accent)) end
+        btn.check:SetShown(sel)
+        btn.check:SetVertexColor(unpack(UI.accent))
 
         local idx = info.idx
         btn:SetScript("OnClick", function()
@@ -392,70 +315,53 @@ local function ShowDungeonDropdown()
     dungeonDD:Show()
 end
 
--- Button tooltip and click
-dungeonSelBtn:SetScript("OnEnter", function(s)
-    GameTooltip:SetOwner(s, "ANCHOR_BOTTOM")
-    local name = H:GetCurrentDungeonName() or L["Unknown"]
-    local mode = H.db.dungeonOverride and L["|cffff8800Manual|r"] or L["|cff00ff00Auto|r"]
-    GameTooltip:SetText(L["Dungeon: "] .. name, 0, 0.8, 1)
-    GameTooltip:AddLine(L["Mode: "] .. mode, 0.7, 0.7, 0.7)
-    GameTooltip:AddLine(L["Click to select dungeon"], 0.7, 0.7, 0.7)
-    GameTooltip:Show()
-end)
-dungeonSelBtn:SetScript("OnLeave", GameTooltip_Hide)
-dungeonSelBtn:SetScript("OnClick", function()
-    if dungeonDD:IsShown() then
-        dungeonDD:Hide()
-    else
-        ShowDungeonDropdown()
-    end
-end)
-
--- Minimize/expand button (arrow pointing down/up)
-local minBtn = IconBtn(headerBg)
-minBtn:SetPoint("TOPRIGHT", headerBg, "TOPRIGHT", -52, -3)
-local minIcon = SetBtnAtlas(minBtn, "UI-HUD-Minimap-Zoom-Out", 12)
-minBtn:SetScript("OnClick", function()
-    H.db.minimized = not H.db.minimized
-    H:UpdateUI()
-end)
-
--- Previous pull (arrow pointing left)
-local prevBtn = IconBtn(headerBg)
-prevBtn:SetPoint("TOPRIGHT", headerBg, "TOPRIGHT", -28, -3)
-local prevIcon = SetBtnAtlas(prevBtn, "shop-icon-carousel-next-hover", 12)
-prevIcon:SetTexCoord(1, 0, 0, 1) -- mirror horizontally to point left
-prevBtn:SetScript("OnClick", function() H:RetreatPull() end)
-
--- Next pull (arrow pointing right)
-local nextBtn = IconBtn(headerBg)
-nextBtn:SetPoint("TOPRIGHT", headerBg, "TOPRIGHT", -4, -3)
-local nextIcon = SetBtnAtlas(nextBtn, "shop-icon-carousel-next-hover", 12)
-nextBtn:SetScript("OnClick", function() H:AdvancePull() end)
-
 ------------------------------------------------------------------------
 -- Forces bar
 ------------------------------------------------------------------------
 local barFrame = CreateFrame("Frame", nil, f)
-barFrame:SetSize(WIDTH - 8, 10)
-barFrame:SetPoint("TOPLEFT", 4, -26)
-Bg(barFrame, 0.1, 0.1, 0.1, 1)
-RegisterBg(barFrame, 0.1, 0.1, 0.1, 1)
+barFrame:SetSize(WIDTH - 8, BAR_H)
+barFrame:SetPoint("TOPLEFT", 4, -HEADER_H - 2)
+Bg(barFrame, 0.1, 0.11, 0.14, 1)
+RegisterBg(barFrame, 0.1, 0.11, 0.14, 1)
 
 local barFill = barFrame:CreateTexture(nil, "ARTWORK", nil, 1)
 barFill:SetPoint("TOPLEFT")
-barFill:SetSize(1, 10)
-barFill:SetColorTexture(0.2, 0.55, 1, 1)
-RegisterTex(barFill, 0.2, 0.55, 1, 1)
-
-local barText = Text(barFrame, 8, "CENTER")
+barFill:SetSize(1, BAR_H)
+local fillColor = RegisterTex(barFill, 0, 0, 0, 1)
+local barText = Text(barFrame, 10, "CENTER")
 barText:SetPoint("CENTER")
+local warning = UI.RouteWarning(f)
+local listTop = LIST_TOP
+
+barFrame:EnableMouse(true)
+barFrame:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(L["Enemy forces"])
+    if H.livePullPercent > 0 then
+        GameTooltip:AddLine(L["Gold shows forces already earned this combat."], 1, 0.84, 0.4, true)
+    elseif H.db.efficiencyTracker then
+        GameTooltip:AddLine(L["The difference compares actual forces with completed pulls."], 0.85, 0.85, 0.85, true)
+    end
+    GameTooltip:Show()
+end)
+barFrame:SetScript("OnLeave", GameTooltip_Hide)
+
+UI.OnTheme(function()
+    local a, b = UI.accent, UI.header
+    headerText:SetTextColor(unpack(a))
+    SetBg(f, unpack(UI.panel))
+    SetBg(headerBg, b[1], b[2], b[3], 1)
+    fillColor.r, fillColor.g, fillColor.b = a[1]*0.55, a[2]*0.55, a[3]*0.55
+    ApplyOpacity(currentOpacity)
+    dungeonDD:SetBackdropColor(unpack(UI.panel))
+    dungeonDD:SetBackdropBorderColor(unpack(a))
+end)
 
 ------------------------------------------------------------------------
 -- Pull list content area
 ------------------------------------------------------------------------
 local listSection = CreateFrame("Frame", nil, f)
-listSection:SetPoint("TOPLEFT", 0, -40)
+listSection:SetPoint("TOPLEFT", 0, -LIST_TOP)
 listSection:SetSize(WIDTH, 100)
 listSection:SetClipsChildren(true)
 
@@ -484,10 +390,11 @@ local function GetPullRow(i)
     row.num:SetPoint("LEFT", 2, 0)
     row.num:SetWidth(18)
 
-    row.bossIcon = row:CreateTexture(nil, "ARTWORK")
-    row.bossIcon:SetSize(14, 14)
+    row.bossIcon = UI.Glyph(row, "boss", 15)
+    row.bossIcon:ClearAllPoints()
     row.bossIcon:SetPoint("CENTER", row.num, "CENTER")
-    row.bossIcon:SetAtlas("UI-HUD-UnitFrame-Target-PortraitOn-Boss-Rare-Star")
+    row.bossIcon:SetVertexColor(1, 0.82, 0)
+
     row.bossIcon:Hide()
 
     -- Stacked portraits with circle border + count badge
@@ -521,7 +428,7 @@ local function GetPullRow(i)
         pf.countFrame:SetAllPoints()
         pf.countFrame:SetFrameLevel(row:GetFrameLevel() + MAX_PORTRAITS + 1)
         pf.count = pf.countFrame:CreateFontString(nil, "OVERLAY")
-        pf.count:SetFont(FONT, 10, "OUTLINE")
+        UI.Font(pf.count, 10)
         pf.count:SetPoint("BOTTOMRIGHT", pf, "BOTTOMRIGHT", 2, -2)
         pf.count:SetTextColor(1, 1, 1)
         pf.count:Hide()
@@ -546,15 +453,16 @@ local function GetPullRow(i)
         row.portraits[j] = pf
     end
 
-    row.cumPct = Text(row, 8, "RIGHT")
+    row.cumPct = Text(row, 10, "RIGHT")
     row.cumPct:SetPoint("RIGHT", -2, 0)
     row.cumPct:SetWidth(42)
-    row.cumPct:SetTextColor(0.55, 0.55, 0.55)
+    row.cumPct:SetTextColor(0.76, 0.79, 0.84)
 
-    row.check = Text(row, 9, "CENTER")
+    row.check = UI.Glyph(row, "check", 14)
+    row.check:ClearAllPoints()
     row.check:SetPoint("CENTER", row.num, "CENTER")
-    row.check:SetTextColor(0.2, 1, 0.2)
-    row.check:SetText("v")
+    row.check:SetVertexColor(0.35, 0.95, 0.65)
+
     row.check:Hide()
 
     row:Hide()
@@ -571,10 +479,10 @@ Bg(expandedBlock, 0.12, 0.1, 0.02, 0.9)
 RegisterBg(expandedBlock, 0.12, 0.1, 0.02, 0.9)
 expandedBlock:Hide()
 
-local expandedCumPct = Text(expandedBlock, 8, "RIGHT")
-expandedCumPct:SetPoint("TOPRIGHT", -2, -(EXPANDED_TITLE_H + (MOB_ROW_H - 8) / 2))
+local expandedCumPct = Text(expandedBlock, 10, "RIGHT")
+expandedCumPct:SetPoint("TOPRIGHT", -2, -(EXPANDED_TITLE_H + (MOB_ROW_H - 10) / 2))
 expandedCumPct:SetWidth(42)
-expandedCumPct:SetTextColor(0.55, 0.55, 0.55)
+expandedCumPct:SetTextColor(0.76, 0.79, 0.84)
 
 -- Orange border for incomplete pulls
 local incompleteBorder = CreateFrame("Frame", nil, expandedBlock, "BackdropTemplate")
@@ -604,10 +512,11 @@ local function GetExpandedMobRow(i)
     row.count:SetWidth(COL_COUNT_W)
     row.count:SetTextColor(0.7, 0.7, 0.7)
 
-    row.skull = row:CreateTexture(nil, "ARTWORK")
-    row.skull:SetSize(14, 14)
+    row.skull = UI.Glyph(row, "boss", 15)
+    row.skull:ClearAllPoints()
     row.skull:SetPoint("CENTER", row.count, "CENTER")
-    row.skull:SetAtlas("UI-HUD-UnitFrame-Target-PortraitOn-Boss-Rare-Star")
+    row.skull:SetVertexColor(1, 0.82, 0)
+
     row.skull:Hide()
 
     -- Column 2: portrait with circle border
@@ -628,9 +537,10 @@ local function GetExpandedMobRow(i)
     row.portrait:AddMaskTexture(mask)
 
     -- Name text (shown next to portrait, smaller)
-    row.name = Text(row, 9)
+    row.name = Text(row, 10)
     row.name:SetPoint("LEFT", row.portrait, "RIGHT", 4, 0)
-    row.name:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+    -- Keep the first name clear of the cumulative forces column.
+    row.name:SetPoint("RIGHT", row, "RIGHT", i == 1 and -46 or -2, 0)
     row.name:SetWordWrap(false)
 
     -- Tooltip on hover (includes forces)
@@ -657,6 +567,7 @@ end
 -- Scroll
 ------------------------------------------------------------------------
 local scrollOffset = 0
+local scrolledPull, scrolledHeight
 f:EnableMouseWheel(true)
 f:SetScript("OnMouseWheel", function(_, delta)
     local contentH = listContent:GetHeight()
@@ -669,7 +580,6 @@ end)
 ------------------------------------------------------------------------
 -- Resize handle (bottom edge)
 ------------------------------------------------------------------------
-local MIN_FRAME_HEIGHT = 80
 local MAX_FRAME_HEIGHT = 800
 
 local resizeHandle = CreateFrame("Frame", nil, f)
@@ -685,7 +595,7 @@ resizeIndicator:SetPoint("CENTER", resizeHandle, "CENTER", 0, 0)
 resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0)
 
 local function UpdateResizeHandleVisibility()
-    if H.db.locked then
+    if H.db.locked or H.db.minimized then
         resizeHandle:EnableMouse(false)
         resizeIndicator:SetColorTexture(0.5, 0.5, 0.5, 0)
     else
@@ -705,37 +615,28 @@ resizeHandle:SetScript("OnLeave", function()
     end
 end)
 
-local isResizing = false
-resizeHandle:SetScript("OnMouseDown", function(_, btn)
-    if btn == "LeftButton" and not H.db.locked then
-        isResizing = true
-        f.resizeStartY = select(2, GetCursorPosition()) / f:GetEffectiveScale()
-        f.resizeStartH = f:GetHeight()
-    end
-end)
-
-resizeHandle:SetScript("OnMouseUp", function()
-    if isResizing then
-        isResizing = false
-        -- Save the list section height as the user's custom height
-        local listTop = H.db.minimized and 26 or 40
-        local customH = f:GetHeight() - listTop - 6
-        if customH >= 40 then
-            H.db.frameHeight = customH
-        end
-    end
-end)
-
-resizeHandle:SetScript("OnUpdate", function()
-    if not isResizing then return end
+local function Resize()
     local curY = select(2, GetCursorPosition()) / f:GetEffectiveScale()
-    local delta = f.resizeStartY - curY
-    local newH = math.max(MIN_FRAME_HEIGHT, math.min(f.resizeStartH + delta, MAX_FRAME_HEIGHT))
+    local newH = math.max(listTop + 46, math.min(f.resizeStartH + f.resizeStartY - curY, MAX_FRAME_HEIGHT))
     f:SetHeight(newH)
-    local listTop = H.db.minimized and 26 or 40
-    local listH = newH - listTop - 6
-    listSection:SetHeight(math.max(listH, 20))
+    listSection:SetHeight(math.max(newH - listTop - 6, 40))
+end
+
+resizeHandle:SetScript("OnMouseDown", function(self, btn)
+    if btn ~= "LeftButton" or H.db.locked or H.db.minimized then return end
+    UI.PinForResize(f, "framePoint")
+    f.resizeStartY = select(2, GetCursorPosition()) / f:GetEffectiveScale()
+    f.resizeStartH = f:GetHeight()
+    self:SetScript("OnUpdate", Resize)
 end)
+resizeHandle:SetScript("OnMouseUp", function(self)
+    if not self:GetScript("OnUpdate") then return end
+    self:SetScript("OnUpdate", nil)
+    H.db.frameHeight = listSection:GetHeight()
+    scrolledPull = nil
+    H:UpdateUI()
+end)
+resizeHandle:SetScript("OnHide", function(self) self:SetScript("OnUpdate", nil) end)
 
 ------------------------------------------------------------------------
 -- Hover: boost opacity when frame is transparent
@@ -753,16 +654,7 @@ f:SetScript("OnLeave", function()
 end)
 
 ------------------------------------------------------------------------
--- Open WoW Settings panel to MDTHelper
-------------------------------------------------------------------------
-function H:ToggleSettings()
-    if H.settingsCategory then
-        Settings.OpenToCategory(H.settingsCategory:GetID())
-    end
-end
-
-------------------------------------------------------------------------
--- Update UI
+-- UI event coalescing
 ------------------------------------------------------------------------
 function H:UpdateUI()
     if self._updatePending then return end
@@ -777,14 +669,11 @@ function H:UpdateUI()
 end
 
 function H:_DoUpdateUI()
+    if self.RefreshLauncher then self:RefreshLauncher() end
     -- Restore position & scale only once on load
     if not self._positionRestored then
         f:SetScale(self.db and self.db.uiScale or 1)
-        if self.db and self.db.framePoint then
-            local p = self.db.framePoint
-            f:ClearAllPoints()
-            f:SetPoint(p[1], UIParent, p[2], p[3], p[4])
-        end
+        UI.Place(f, "framePoint")
         self._positionRestored = true
     end
 
@@ -795,74 +684,23 @@ function H:_DoUpdateUI()
     f:Show()
     f:SetScale(self.db.uiScale or 1)
     ApplyOpacity(self.db.bgAlpha or 1)
-    UpdateAutoBtnColor()
-
-    -- Highlight dungeon button orange when manually overridden
-    if dungeonSelBtn._icon then
-        if self.db.dungeonOverride then
-            dungeonSelBtn._icon:SetVertexColor(1, 0.5, 0)
-        else
-            dungeonSelBtn._icon:SetVertexColor(0.7, 0.7, 0.7)
-        end
-    end
-
     local total = self:GetPullCount()
     local cur = self.currentPullIdx
     local n = #self.pulls
     local minimized = self.db.minimized
     local expandCurrent = not self.db.compactMode
+    UI.SetButton(autoBtn, self.db.autoAdvance and "play" or "pause", self.db.autoAdvance, false, not self.db.autoAdvance)
+    UI.SetButton(minBtn, minimized and "expand" or "collapse")
+    UI.SetButton(prevBtn, nil, false, cur <= 1)
+    UI.SetButton(nextBtn, nil, false, cur >= total)
+    UI.SetButton(dungeonSelBtn, nil, self.db.dungeonOverride ~= nil, false, self.db.dungeonOverride ~= nil)
+    UI.SetButton(mapBtn, nil, self.db.mapPopout)
+    headerText:SetText(total > 99 and (cur .. "/" .. total) or string.format(L["Pull %d / %d"], cur, total))
 
-    -- Update minimize button icon direction
-    minIcon:SetAtlas(minimized and "UI-HUD-Minimap-Zoom-In" or "UI-HUD-Minimap-Zoom-Out", false)
-
-    -- Header
-    headerText:SetText(string.format(L["Pull %d / %d"], cur, total) .. " |r")
-
-    -- Forces bar — hide when minimized
-    if minimized then
-        barFrame:Hide()
-        listSection:SetPoint("TOPLEFT", 0, -26)
-    else
-        barFrame:Show()
-        listSection:SetPoint("TOPLEFT", 0, -40)
-    end
-
-    -- Forces bar values (update even if hidden, so it's ready when expanded)
-    local gained = self.totalForcesGained
-    local needed = self.totalForcesRequired
-    if needed <= 0 then
-        needed = 0
-        for _, pull in ipairs(self.pulls) do needed = needed + pull.totalForces end
-    end
-    local bw = WIDTH - 8
-    if needed > 0 then
-        local pct = math.min(gained / needed, 1)
-        barFill:SetWidth(math.max(pct * bw, 1))
-        local baseText = gained .. "/" .. needed .. "  " .. math.floor(pct * 100) .. "%"
-
-        -- Efficiency tracking: actual vs planned forces through completed pulls
-        if self.db.efficiencyTracker and cur > 1 then
-            local plannedThrough = 0
-            for i = 1, cur - 1 do
-                if self.pulls[i] and self.pulls[i].completed then
-                    plannedThrough = plannedThrough + self.pulls[i].totalForces
-                end
-            end
-            local plannedPct = (plannedThrough / needed) * 100
-            local actualPct = (gained / needed) * 100
-            local diff = actualPct - plannedPct
-            if diff >= 0.1 then
-                baseText = baseText .. string.format("  |cFF00FF00+%.1f%%|r", diff)
-            elseif diff <= -0.1 then
-                baseText = baseText .. string.format("  |cFFFF4444%.1f%%|r", diff)
-            end
-        end
-
-        barText:SetText(baseText)
-    else
-        barFill:SetWidth(1)
-        barText:SetText("")
-    end
+    barFrame:SetShown(not minimized)
+    listTop = minimized and MINI_TOP or LIST_TOP
+    listTop = listTop + warning:Refresh(true, listTop)
+    listSection:SetPoint("TOPLEFT", 0, -listTop)
 
     -- Pre-compute cumulative forces for each pull
     local cumForces = {}
@@ -872,10 +710,14 @@ function H:_DoUpdateUI()
         cumForces[i] = runningForces
     end
 
+    local needed = self.totalForcesRequired > 0 and self.totalForcesRequired or runningForces
+    if not minimized then self:UpdatePullForcesDisplay(needed) end
+
     -- Build the expanded block for the current pull
     local pull = self.pulls[cur]
     local expandedHeight = EXPANDED_TITLE_H
-    if pull and expandCurrent then
+    expandCurrent = expandCurrent and pull and #pull.enemies > 0
+    if expandCurrent then
         local numEnemies = #pull.enemies
         for i = 1, math.max(numEnemies, #expandedMobRows) do
             local row = GetExpandedMobRow(i)
@@ -935,127 +777,107 @@ function H:_DoUpdateUI()
         expandedBlock:Hide()
     end
 
-    -- Determine which pulls to show
-    -- In minimized mode: only current pull + next pull
-    -- In full mode: all pulls
-    local showPull = {}
-    if minimized then
-        showPull[cur] = true
-        if cur + 1 <= n then showPull[cur + 1] = true end
-    else
-        for i = 1, n do showPull[i] = true end
-    end
-
-    -- Layout pulls in the list
-    local yOff = 0
-
-    for i = 1, math.max(n, #pullRows) do
-        local row = GetPullRow(i)
-        if i <= n and showPull[i] then
-            local p = self.pulls[i]
-
-            if i == cur and expandCurrent then
-                -- Place the expanded block here instead of a compact row
-                expandedBlock:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -yOff)
-                yOff = yOff + expandedHeight + 2
-                row:Hide()
-            else
-                row:Show()
-                row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -yOff)
-                yOff = yOff + ROW_H + 1
-
-                row.num:SetText(tostring(i))
-                local pr, pg, pb = 0.7, 0.7, 0.7
-                if p.color then
-                    pr = tonumber(p.color[1]) or 0.7
-                    pg = tonumber(p.color[2]) or 0.7
-                    pb = tonumber(p.color[3]) or 0.7
-                    if pr > 1 or pg > 1 or pb > 1 then pr, pg, pb = pr / 255, pg / 255, pb / 255 end
-                end
-
-                -- Populate stacked portraits (one per enemy type)
-                local ptIdx = 0
-                for _, e in ipairs(p.enemies) do
-                    ptIdx = ptIdx + 1
-                    if ptIdx > MAX_PORTRAITS then break end
-                    local pf = row.portraits[ptIdx]
-                    SetPortrait(pf.tex, e.displayId)
-                    pf.mobName = e.name
-                    if e.forces > 0 then
-                        pf.mobForces = e.numClones ..
-                        "x " .. ForcePct(e.forces) .. " = " .. ForcePct(e.forces * e.numClones)
-                    else
-                        pf.mobForces = ""
-                    end
-                    if e.isBoss then
-                        pf.border:SetVertexColor(0.9, 0.75, 0.1, 1)
-                        pf.count:Hide()
-                    elseif e.numClones > 1 then
-                        pf.border:SetVertexColor(0.4, 0.4, 0.4, 1)
-                        pf.count:SetText(tostring(e.numClones))
-                        pf.count:Show()
-                    else
-                        pf.border:SetVertexColor(0.4, 0.4, 0.4, 1)
-                        pf.count:Hide()
-                    end
-                    pf:Show()
-                end
-                -- Hide unused portraits
-                for j = ptIdx + 1, MAX_PORTRAITS do
-                    row.portraits[j]:Hide()
-                end
-
-                -- Cumulative % up to this pull
-                if needed > 0 and cumForces[i] then
-                    row.cumPct:SetText(string.format("%.1f%%", (cumForces[i] / needed) * 100))
-                    row.cumPct:Show()
-                else
-                    row.cumPct:Hide()
-                end
-
-                local dimPortraits = false
-                if p.completed then
-                    SetBg(row, 0.06, 0.06, 0.06, 0.7)
-                    row.num:Hide()
-                    row.bossIcon:Hide()
-                    row.check:Show()
-                    row.cumPct:SetTextColor(0.25, 0.25, 0.25)
-                    dimPortraits = true
-                else
-                    if i == cur then
-                        SetBg(row, p.incomplete and 0.3 or 0.18, 0.12, 0.02, 0.9)
-                        pr, pg, pb = 1, 0.82, 0
-                    else
-                        SetBg(row, 0.08, 0.08, 0.08, 0.7)
-                    end
-                    row.check:Hide()
-                    if p.hasBoss then
-                        row.num:Hide()
-                        row.bossIcon:Show()
-                    else
-                        row.num:Show()
-                        row.bossIcon:Hide()
-                    end
-                    row.num:SetTextColor(pr, pg, pb)
-                    row.cumPct:SetTextColor(0.55, 0.55, 0.55)
-                end
-                -- Dim portraits for completed pulls
-                for j = 1, math.min(ptIdx, MAX_PORTRAITS) do
-                    row.portraits[j]:SetAlpha(dimPortraits and 0.3 or 1)
-                end
-            end
+    -- Reuse compact rows by visible slot. Minimized mode should allocate at
+    -- most two rows even when the route has hundreds of pulls.
+    local yOff, visibleRows = 0, 0
+    local first, last = minimized and cur or 1, minimized and math.min(cur + 1, n) or n
+    for i = first, last do
+        if i == cur and expandCurrent then
+            expandedBlock:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -yOff)
+            yOff = yOff + expandedHeight + 2
         else
-            row:Hide()
-            for j = 1, MAX_PORTRAITS do
+            visibleRows = visibleRows + 1
+            local row, p = GetPullRow(visibleRows), self.pulls[i]
+            row:Show()
+            row:SetPoint("TOPLEFT", listContent, "TOPLEFT", 0, -yOff)
+            yOff = yOff + ROW_H + 1
+
+            row.num:SetText(tostring(i))
+            local pr, pg, pb = 0.7, 0.7, 0.7
+            if p.color then
+                pr = tonumber(p.color[1]) or 0.7
+                pg = tonumber(p.color[2]) or 0.7
+                pb = tonumber(p.color[3]) or 0.7
+                if pr > 1 or pg > 1 or pb > 1 then pr, pg, pb = pr / 255, pg / 255, pb / 255 end
+            end
+
+            -- Populate stacked portraits (one per enemy type)
+            local ptIdx = 0
+            for _, e in ipairs(p.enemies) do
+                ptIdx = ptIdx + 1
+                if ptIdx > MAX_PORTRAITS then break end
+                local pf = row.portraits[ptIdx]
+                SetPortrait(pf.tex, e.displayId)
+                pf.mobName = e.name
+                if e.forces > 0 then
+                    pf.mobForces = e.numClones ..
+                    "x " .. ForcePct(e.forces) .. " = " .. ForcePct(e.forces * e.numClones)
+                else
+                    pf.mobForces = ""
+                end
+                if e.isBoss then
+                    pf.border:SetVertexColor(0.9, 0.75, 0.1, 1)
+                    pf.count:Hide()
+                elseif e.numClones > 1 then
+                    pf.border:SetVertexColor(0.4, 0.4, 0.4, 1)
+                    pf.count:SetText(tostring(e.numClones))
+                    pf.count:Show()
+                else
+                    pf.border:SetVertexColor(0.4, 0.4, 0.4, 1)
+                    pf.count:Hide()
+                end
+                pf:Show()
+            end
+            -- Hide unused portraits
+            for j = ptIdx + 1, MAX_PORTRAITS do
                 row.portraits[j]:Hide()
+            end
+
+            -- Cumulative % up to this pull
+            if needed > 0 and cumForces[i] then
+                row.cumPct:SetText(string.format("%.1f%%", (cumForces[i] / needed) * 100))
+                row.cumPct:Show()
+            else
+                row.cumPct:Hide()
+            end
+
+            local dimPortraits = false
+            if p.completed then
+                SetBg(row, 0.06, 0.06, 0.06, 0.7)
+                row.num:Hide()
+                row.bossIcon:Hide()
+                row.check:Show()
+                row.cumPct:SetTextColor(0.56, 0.59, 0.63)
+                dimPortraits = true
+            else
+                if i == cur then
+                    SetBg(row, p.incomplete and 0.3 or 0.18, 0.12, 0.02, 0.9)
+                    pr, pg, pb = 1, 0.82, 0
+                else
+                    SetBg(row, 0.08, 0.08, 0.08, 0.7)
+                end
+                row.check:Hide()
+                if p.hasBoss then
+                    row.num:Hide()
+                    row.bossIcon:Show()
+                else
+                    row.num:Show()
+                    row.bossIcon:Hide()
+                end
+                row.num:SetTextColor(pr, pg, pb)
+                row.cumPct:SetTextColor(0.76, 0.79, 0.84)
+            end
+            -- Dim portraits for completed pulls
+            for j = 1, math.min(ptIdx, MAX_PORTRAITS) do
+                row.portraits[j]:SetAlpha(dimPortraits and 0.3 or 1)
             end
         end
     end
+    for i = visibleRows + 1, #pullRows do pullRows[i]:Hide() end
 
     listContent:SetHeight(math.max(yOff, 1))
 
     -- Size the frame to fit
-    local listTop = minimized and 26 or 40
     local customH = self.db.frameHeight
     local maxListH
     if customH and not minimized then
@@ -1068,58 +890,50 @@ function H:_DoUpdateUI()
     listSection:SetHeight(maxListH)
     UpdateResizeHandleVisibility()
 
-    -- Auto scroll / reset scroll
+    -- Keep manual scroll while forces tick. Follow the active row again
+    -- when the player advances or a different route is selected.
     if minimized then
-        scrollOffset = 0
-        listContent:SetPoint("TOPLEFT", 4, 0)
+        scrollOffset, scrolledPull = 0, nil
     else
-        local contentH = yOff
-        local viewH = listSection:GetHeight()
-        if contentH > viewH then
-            -- Find the Y offset of the expanded block
-            local curY = 0
-            for i = 1, cur - 1 do
-                if self.pulls[i] then
-                    curY = curY + ROW_H + 1
-                end
-            end
-            -- Center the expanded block in view if possible
-            local tgt = math.max(0, curY - 40)
-            local mx = math.max(0, contentH - viewH)
-            scrollOffset = math.min(tgt, mx)
-            listContent:SetPoint("TOPLEFT", 4, scrollOffset)
-        else
-            scrollOffset = 0
-            listContent:SetPoint("TOPLEFT", 4, 0)
+        local activeHeight = expandCurrent and expandedHeight or ROW_H
+        if scrolledPull ~= pull or scrolledHeight ~= activeHeight then
+            local context = math.max(0, math.min(40, maxListH - activeHeight))
+            scrollOffset = math.max(0, (cur - 1) * (ROW_H + 1) - context)
+            scrolledPull, scrolledHeight = pull, activeHeight
         end
+        scrollOffset = math.min(scrollOffset, math.max(0, yOff - maxListH))
     end
-
-    -- Overlay live pull forces during combat
-    if self.UpdatePullForcesDisplay then self:UpdatePullForcesDisplay() end
+    listContent:SetPoint("TOPLEFT", 4, scrollOffset)
 end
 
-------------------------------------------------------------------------
--- Live pull forces display (updated by ForcesOverlay.lua during combat)
-------------------------------------------------------------------------
-function H:UpdatePullForcesDisplay()
+function H:UpdatePullForcesDisplay(needed)
     if not f:IsShown() then return end
-    if not self.livePullPercent or self.livePullPercent <= 0 then return end
-
     local gained = self.totalForcesGained
-    local needed = self.totalForcesRequired
+    needed = needed or self.totalForcesRequired
     if needed <= 0 then
-        needed = 0
-        for _, pull in ipairs(self.pulls) do needed = needed + pull.totalForces end
+        barFill:SetWidth(1)
+        barText:SetText("")
+        return
     end
-
-    -- Append live pull % to the forces bar text
-    if needed > 0 then
-        local pct = math.min(gained / needed, 1)
-        local base = gained .. "/" .. needed .. "  " .. math.floor(pct * 100) .. "%"
-        barText:SetText(base .. "  |cFFFFCC00+" .. string.format("%.1f%%", self.livePullPercent) .. "|r")
+    local pct = math.min(gained / needed, 1)
+    barFill:SetWidth(math.max(pct * (WIDTH - 8), 1))
+    local text = gained .. "/" .. needed .. "  " .. math.floor(pct * 100) .. "%"
+    -- The gold value is a subset of gained, never a forecast. Outside
+    -- combat this space shows the difference versus completed pulls.
+    if self.livePullPercent > 0 then
+        text = text .. string.format("  |cFFFFCC00+%.1f%%|r", self.livePullPercent)
+    elseif self.db.efficiencyTracker and not self.keyCompleted and self.currentPullIdx > 1 then
+        local planned = 0
+        for i = 1, self.currentPullIdx do
+            local pull = self.pulls[i]
+            if pull and pull.completed then planned = planned + pull.totalForces end
+        end
+        local diff = (gained - planned) / needed * 100
+        if diff >= 0.1 then
+            text = text .. string.format("  |cFF00FF00+%.1f%%|r", diff)
+        elseif diff <= -0.1 then
+            text = text .. string.format("  |cFFFF6666%.1f%%|r", diff)
+        end
     end
-
-    -- Keep the expanded row's planned cumulative percentage visible in combat.
-    -- livePullPercent is already-earned forces (included in gained), not a
-    -- prediction of the forces from enemies that are still alive.
+    barText:SetText(text)
 end

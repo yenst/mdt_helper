@@ -3,11 +3,14 @@
 ## Notes: Live route guide for MDT dungeon routes
 ## Notes-zhCN: MDT 地下城路线实时指引
 ## Author: MDTHelper
-## Version: 10.1.1
+## Version: 10.2.0
 ## X-Curse-Project-ID: 1465783
 ## Dependencies: MythicDungeonTools
-## OptionalDeps: MDT_Legacy
+## OptionalDeps: MDT_Legacy, EllesmereUI
 ## IconTexture: Interface\AddOns\MDTHelper\MDTHelper.tga
+## AddonCompartmentFunc: MDTHelper_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: MDTHelper_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: MDTHelper_OnAddonCompartmentLeave
 ## SavedVariables: MDTHelperDB
 
 ## Category-enUS: Mythic+ Dungeons
@@ -25,7 +28,10 @@
 Locales.lua
 Core.lua
 BundledRoutes.lua
+Widgets.lua
 RouteGuide.lua
 ForcesOverlay.lua
 MapPopout.lua
+Launcher.lua
 Settings.lua
+Ellesmere.lua

@@ -9,11 +9,19 @@ local issecretvalue = issecretvalue or function() return false end
 -- call tonumber/tostring on them. Use SetFormattedText for display.
 ------------------------------------------------------------------------
 local function GetRawForces(unitToken)
-    if not unitToken then return nil end
+    if issecretvalue(unitToken) or not unitToken then return nil end
     if not C_ScenarioInfo or not C_ScenarioInfo.GetUnitCriteriaProgressValues then return nil end
     local ok, value, percent, percentText = pcall(C_ScenarioInfo.GetUnitCriteriaProgressValues, unitToken)
     if not ok then return nil end
     return value, percent, percentText
+end
+
+-- From 12.0.7 onward the numeric API uses [0, 1]. Keep supporting older
+-- percentage-point values as well, including sub-1% mobs on older builds.
+local normalized = not GetBuildInfo or (select(4, GetBuildInfo()) or 120007) >= 120007
+local function PercentagePoints(percent)
+    if normalized and percent <= 1 then return percent * 100 end
+    return percent
 end
 
 -- Non-secret version for calculations (returns nil if values are secret)
@@ -24,21 +32,22 @@ function H:GetUnitForcesInfo(unitToken)
     value = tonumber(value) or 0
     percent = tonumber(percent) or 0
     if value <= 0 and percent <= 0 then return nil end
-    -- Since 12.0.7 percentValue uses the [0, 1] range. Keep this helper's
-    -- historical percentage-point return value for any internal callers.
-    if percent <= 1 then percent = percent * 100 end
-    return value, percent
+    return value, PercentagePoints(percent)
 end
 
-------------------------------------------------------------------------
--- Safe GUID (returns nil if secret)
-------------------------------------------------------------------------
-local function SafeUnitGUID(unit)
-    if not unit then return nil end
-    local guid = UnitGUID(unit)
-    if issecretvalue(guid) then return nil end
-    if type(guid) == "string" then return guid end
-    return nil
+-- The third return is already localized and scaled, without a percent sign.
+-- Send secret text straight to SetFormattedText. Never scale a secret number
+-- if an older API or another addon omitted the display string.
+local function DisplayValue(unit, tooltip)
+    local _, pct, text = GetRawForces(unit)
+    local fmt = tooltip and L["|cFF33FF99Forces:|r %s"] or "%s"
+    if issecretvalue(text) then return fmt .. "%%", text end
+    if type(text) == "string" and text ~= "" then
+        if not text:find("%", 1, true) then fmt = fmt .. "%%" end
+        return fmt, text
+    end
+    if issecretvalue(pct) or type(pct) ~= "number" then return end
+    return tooltip and L["|cFF33FF99Forces:|r %.2f%%"] or "%.1f%%", PercentagePoints(pct)
 end
 
 ------------------------------------------------------------------------
@@ -50,88 +59,103 @@ H.livePullValue = 0
 ------------------------------------------------------------------------
 -- Nameplate overlay using SetFormattedText (works with secret values)
 ------------------------------------------------------------------------
-local overlays = {} -- [nameplate frame] = FontString
+local overlays = {} -- one label per base plate, independent of pooled UnitFrames
+local active = {}   -- [unit token] = overlay, even after the API releases the unit
+local pending = {}  -- units added before the scenario has supplied their values
+local ellesmerePlates
 
 local function ShouldShowForces()
-    if not H.db or not H.db.forcesOverlay then return false end
+    if not H.db or not H.db.enabled or not H.db.forcesOverlay then return false end
     if H.db.forcesTestMode then return true end
-    return H.activeDungeon
+    return H.activeDungeon and not H.keyCompleted
 end
 
-local function GetOrCreateOverlay(nameplate)
+local function HideOverlay(unit)
+    pending[unit] = nil
+    local overlay = active[unit]
+    if not overlay then return end
+    active[unit] = nil
+    overlay.unit = nil
+    overlay.text:Hide()
+    overlay.text:ClearAllPoints()
+end
+
+local function HideAllOverlays()
+    for unit in pairs(active) do HideOverlay(unit) end
+    wipe(pending)
+end
+
+local function PlateAnchor(nameplate)
+    -- EllesmereUI hides Blizzard's UnitFrame and parks its health bar
+    -- offscreen. Stay on the base plate even if EUI handles the event later.
+    if ellesmerePlates then return nameplate end
     local uf = nameplate.unitFrame or nameplate.UnitFrame
-    local parent = uf or nameplate
-    local fs = overlays[nameplate]
-    if not fs or fs:GetParent() ~= parent then
-        if fs then fs:Hide() end
-        fs = parent:CreateFontString(nil, "OVERLAY")
-        fs:SetDrawLayer("OVERLAY", 7)
-        fs:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
-        fs:SetTextColor(0.2, 1.0, 0.6, 1.0)
-        overlays[nameplate] = fs
+    if not uf or (uf.IsForbidden and uf:IsForbidden()) then return nameplate end
+    local bar = uf.healthBar
+    if not bar or (bar.IsForbidden and bar:IsForbidden()) then return nameplate end
+    local alpha = uf.GetAlpha and uf:GetAlpha()
+    if issecretvalue(alpha) or alpha == 0 then return nameplate end
+    return bar
+end
+
+local function ShowOverlay(nameplate, unit, retry)
+    if issecretvalue(unit) or not unit then return end
+    HideOverlay(unit)
+    if not nameplate then
+        if not retry then pending[unit] = true end
+        return
     end
-    return fs, parent
-end
+    if nameplate.IsForbidden and nameplate:IsForbidden() then return end
+    local overlay = overlays[nameplate]
+    if overlay and overlay.unit then HideOverlay(overlay.unit) end
+    local fmt, value = DisplayValue(unit)
+    if not fmt then
+        if not retry then pending[unit] = true end
+        return
+    end
 
-local function ShowOverlay(nameplate, unitToken)
-    local _, rawPct, rawPctText = GetRawForces(unitToken)
-    if not issecretvalue(rawPct) and rawPct == nil then return false end
-
-    local fs, parent = GetOrCreateOverlay(nameplate)
-    fs:ClearAllPoints()
-    local uf = nameplate.unitFrame or nameplate.UnitFrame
-    local anchor = (uf and uf.healthBar) or nameplate
-    local pos = H.db and H.db.forcesPosition or "RIGHT"
+    if not overlay then
+        local label = nameplate:CreateFontString(nil, "OVERLAY")
+        label:SetDrawLayer("OVERLAY", 7)
+        label:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+        label:SetTextColor(0.2, 1.0, 0.6, 1.0)
+        overlay = { text = label }
+        overlays[nameplate] = overlay
+    end
+    local fs = overlay.text
+    if not pcall(fs.SetFormattedText, fs, fmt, value) then
+        fs:Hide()
+        return
+    end
+    local anchor = PlateAnchor(nameplate)
+    local pos = H.db.forcesPosition or "RIGHT"
+    -- EUI can size its click target independently from the painted bar.
+    -- Keep the public plate anchor and let the user adjust the visual gap.
+    local gap = H.db.forcesOffset or 2
     if pos == "BOTTOM" then
-        fs:SetPoint("TOP", anchor, "BOTTOM", 0, -2)
+        fs:SetPoint("TOP", anchor, "BOTTOM", 0, -gap)
     elseif pos == "LEFT" then
-        fs:SetPoint("RIGHT", anchor, "LEFT", -2, 0)
+        fs:SetPoint("RIGHT", anchor, "LEFT", -gap, 0)
     elseif pos == "RIGHT" then
-        fs:SetPoint("LEFT", anchor, "RIGHT", 2, 0)
-    else -- "TOP" (default)
-        fs:SetPoint("BOTTOM", anchor, "TOP", 0, 2)
+        fs:SetPoint("LEFT", anchor, "RIGHT", gap, 0)
+    else -- TOP
+        fs:SetPoint("BOTTOM", anchor, "TOP", 0, gap)
     end
 
-    -- SetFormattedText handles secret values internally. Blizzard's formatted
-    -- return also accounts for percentValue changing to [0, 1] in 12.0.7.
-    local ok
-    if issecretvalue(rawPctText) or rawPctText ~= nil then
-        ok = pcall(fs.SetFormattedText, fs, "%s", rawPctText)
-    else
-        ok = pcall(fs.SetFormattedText, fs, "%.1f%%", rawPct)
-    end
-    if ok then
-        fs:Show()
-        return true
-    end
-    fs:Hide()
-    return false
+    active[unit], overlay.unit = overlay, unit
+    fs:Show()
 end
 
-local function HideOverlay(nameplate)
-    if overlays[nameplate] then overlays[nameplate]:Hide() end
-end
-
-local function OnNameplateAdded(unitToken)
-    if not ShouldShowForces() then return end
-    local nameplate = C_NamePlate.GetNamePlateForUnit(unitToken)
-    if not nameplate then return end
-    if not ShowOverlay(nameplate, unitToken) then
-        HideOverlay(nameplate)
-    end
-end
-
-local function OnNameplateRemoved(unitToken)
-    local nameplate = C_NamePlate.GetNamePlateForUnit(unitToken)
-    if nameplate then HideOverlay(nameplate) end
-end
-
-local function RefreshAllNameplates()
-    if not ShouldShowForces() then return end
-    for i = 1, 40 do
-        local unit = "nameplate" .. i
-        if UnitExists(unit) then
-            OnNameplateAdded(unit)
+-- Called on instance, scenario and settings changes. A target or mouseover
+-- change doesn't alter an enemy's contribution, so it needs no scan.
+function H:RefreshForcesOverlays()
+    HideAllOverlays()
+    if not ShouldShowForces() or not C_NamePlate or not C_NamePlate.GetNamePlates then return end
+    for _, plate in pairs(C_NamePlate.GetNamePlates()) do
+        if not (plate.IsForbidden and plate:IsForbidden()) then
+            local unit
+            if plate.GetUnit then unit = plate:GetUnit() else unit = plate.namePlateUnitToken end
+            ShowOverlay(plate, unit)
         end
     end
 end
@@ -141,41 +165,29 @@ end
 ------------------------------------------------------------------------
 local function InitTooltip()
     if not TooltipDataProcessor or not TooltipDataProcessor.AddTooltipPostCall then return end
-    local nativeLineType = Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitCriteriaProgress
+    -- Since 12.1.5 Blizzard adds its own enemy forces line.
+    if Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitCriteriaProgress then return end
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, function(tooltip)
-        if not H.db or not H.db.forcesTooltip then return end
+        if not H.db or not H.db.enabled or not H.db.forcesTooltip then return end
         if not H.activeDungeon then return end
-        -- Since 12.1.5 Blizzard adds its own enemy forces line; don't duplicate it.
-        if nativeLineType then return end
         -- Only decorate the mouseover tooltip; other addons' tooltips may be unnamed.
         if tooltip ~= GameTooltip then return end
         local tooltipName = tooltip:GetName()
         if not tooltipName then return end
-        local _, rawPct, rawPctText = GetRawForces("mouseover")
-        if not issecretvalue(rawPct) and rawPct == nil then return end
+        local fmt, value = DisplayValue("mouseover", true)
+        if not fmt then return end
         tooltip:AddLine(" ")
         local n = tooltip:NumLines()
         local textLeft = _G[tooltipName .. "TextLeft" .. n]
-        if textLeft then
-            if issecretvalue(rawPctText) or rawPctText ~= nil then
-                pcall(textLeft.SetFormattedText, textLeft, L["|cFF33FF99Forces:|r %s"], rawPctText)
-            else
-                pcall(textLeft.SetFormattedText, textLeft, L["|cFF33FF99Forces:|r %.2f%%"], rawPct)
-            end
-            tooltip:Show()
-        end
+        if textLeft and pcall(textLeft.SetFormattedText, textLeft, fmt, value) then tooltip:Show() end
     end)
 end
 
 ------------------------------------------------------------------------
--- Pull forces scan — uses scenario criteria (not per-mob secret values)
--- Per-mob values are secret so we can't sum them in Lua.
--- Instead, estimate pull forces from scenario delta during combat.
+-- Core records the forces count at combat start. Only the scenario delta
+-- is safe to use here, since individual mob values can be secret.
 ------------------------------------------------------------------------
 function H:ScanPullForces()
-    -- Use the scenario criteria delta approach from Core.lua's combat tracking
-    -- This is already handled by combatForcesSnapshot in Core.lua
-    -- Return the delta since combat started
     if not self.activeDungeon then return 0, 0 end
     local gained = self.totalForcesGained or 0
     local snapshot = self.combatForcesSnapshot or 0
@@ -186,67 +198,66 @@ function H:ScanPullForces()
 end
 
 ------------------------------------------------------------------------
--- Debug: /mdth forcesrefresh
+-- Diagnostic refresh
 ------------------------------------------------------------------------
 function H:ForcesRefresh()
     print("|cff00ccffMDTHelper|r: --- Forces Refresh ---")
     print("  ShouldShow: " .. tostring(ShouldShowForces()))
-    RefreshAllNameplates()
+    self:RefreshForcesOverlays()
     local shown = 0
-    for _, fs in pairs(overlays) do
-        if fs:IsShown() then shown = shown + 1 end
-    end
+    for _ in pairs(active) do shown = shown + 1 end
     print("  Overlays shown: " .. shown)
     print("  --- End ---")
 end
 
 ------------------------------------------------------------------------
--- Boot
+-- Event-driven updates
 ------------------------------------------------------------------------
-local bootFrame = CreateFrame("Frame")
-bootFrame:RegisterEvent("PLAYER_LOGIN")
-bootFrame:SetScript("OnEvent", function(self)
-    self:UnregisterEvent("PLAYER_LOGIN")
+local function UpdateUnit(unit, retry)
+    if not ShouldShowForces() or issecretvalue(unit) or not unit then return end
+    if C_NamePlate and C_NamePlate.GetNamePlateForUnit then
+        ShowOverlay(C_NamePlate.GetNamePlateForUnit(unit), unit, retry)
+    end
+end
 
-    local ef = CreateFrame("Frame")
-    ef:RegisterEvent("NAME_PLATE_UNIT_ADDED")
-    ef:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
-    ef:RegisterEvent("PLAYER_TARGET_CHANGED")
-    ef:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
-
-    ef:SetScript("OnEvent", function(_, event, ...)
-        if event == "NAME_PLATE_UNIT_ADDED" then
-            OnNameplateAdded(...)
-        elseif event == "NAME_PLATE_UNIT_REMOVED" then
-            OnNameplateRemoved(...)
-        elseif event == "PLAYER_TARGET_CHANGED" or event == "UPDATE_MOUSEOVER_UNIT" then
-            if ShouldShowForces() then
-                RefreshAllNameplates()
-            end
+local frame = CreateFrame("Frame")
+frame:RegisterEvent("PLAYER_LOGIN")
+frame:SetScript("OnEvent", function(self, event, unit)
+    if event == "PLAYER_LOGIN" then
+        self:UnregisterEvent("PLAYER_LOGIN")
+        ellesmerePlates = C_AddOns and C_AddOns.IsAddOnLoaded and C_AddOns.IsAddOnLoaded("EllesmereUINameplates")
+        self:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+        self:RegisterEvent("NAME_PLATE_UNIT_REMOVED")
+        self:RegisterEvent("SCENARIO_UPDATE")
+        self:RegisterEvent("SCENARIO_CRITERIA_UPDATE")
+        self:RegisterEvent("CHALLENGE_MODE_START")
+        self:RegisterEvent("CHALLENGE_MODE_RESET")
+        self:RegisterEvent("CHALLENGE_MODE_COMPLETED")
+        self:RegisterEvent("PLAYER_LEAVING_WORLD")
+        self:RegisterEvent("PLAYER_REGEN_ENABLED")
+        InitTooltip()
+    elseif event == "NAME_PLATE_UNIT_ADDED" then
+        UpdateUnit(unit)
+    elseif event == "NAME_PLATE_UNIT_REMOVED" then
+        if not issecretvalue(unit) and unit then HideOverlay(unit) end
+    elseif event == "SCENARIO_UPDATE" or event == "CHALLENGE_MODE_START" then
+        H:RefreshForcesOverlays()
+    elseif event == "SCENARIO_CRITERIA_UPDATE" then
+        -- Core receives this event first. Its deferred guide repaint uses
+        -- these counters, so live progress needs no polling or extra redraw.
+        if H.activeDungeon and H.inCombat and not H.keyCompleted then
+            H.livePullPercent, H.livePullValue = H:ScanPullForces()
         end
-    end)
-
-    InitTooltip()
-
-    -- Periodic refresh for overlays
-    C_Timer.NewTicker(1.0, function()
-        if ShouldShowForces() then
-            RefreshAllNameplates()
-        end
-    end)
-
-    -- Live pull forces during combat (scenario delta approach)
-    C_Timer.NewTicker(0.5, function()
-        if not H.activeDungeon then return end
-        if InCombatLockdown() then
-            local pct, val = H:ScanPullForces()
-            H.livePullPercent = pct
-            H.livePullValue = val
-            if H.UpdatePullForcesDisplay then H:UpdatePullForcesDisplay() end
-        elseif H.livePullPercent > 0 then
-            H.livePullPercent = 0
-            H.livePullValue = 0
+        -- Retry once. Friends and other non-contributors can stay empty
+        -- for the rest of the key without being queried on every kill.
+        for token in pairs(pending) do UpdateUnit(token, true) end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if H.livePullPercent ~= 0 or H.livePullValue ~= 0 then
+            H.livePullPercent, H.livePullValue = 0, 0
             if H.UpdateUI then H:UpdateUI() end
         end
-    end)
+    elseif event == "PLAYER_LEAVING_WORLD" or event == "CHALLENGE_MODE_RESET"
+        or event == "CHALLENGE_MODE_COMPLETED" then
+        HideAllOverlays()
+    end
 end)

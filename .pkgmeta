@@ -3,19 +3,26 @@
 # tooling, tests, notes and old release zips out.
 package-as: MDTHelper
 
+manual-changelog:
+  filename: RELEASE_NOTES.md
+  markup-type: markdown
+
 move-folders:
   MDTHelper/MDTHelper: MDTHelper
 
 ignore:
+  - .claude
   - assets
   - tests
   - scripts
   - backups
+  - dist
   - "*.zip"
   - README.md
   - CLAUDE.md
   - CURSEFORGE.md
   - NAMEPLATE_NOTES.md
+  - RELEASE_NOTES.md
   - RELEASE_NOTES_*.md
 
 enable-nolib-creation: no

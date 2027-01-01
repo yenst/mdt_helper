@@ -1,364 +1,343 @@
-local H = MDTHelper
-local L = H.L
+local _, H = ...
+local L, UI = H.L, H.UI
 
-------------------------------------------------------------------------
--- WoW Settings panel for MDTHelper
-------------------------------------------------------------------------
-local optionsFrame = CreateFrame("Frame")
-optionsFrame:SetSize(400, 400)
-optionsFrame:Hide()
+-- The two options panels use the same definitions, ranges and setters. The
+-- getters read H.db on demand because saved variables arrive at ADDON_LOADED.
+local function UpdateGuide() H:UpdateUI() end
+local function UpdateMap() H:RefreshMapPopout() end
+local function UpdatePlates() H:RefreshForcesOverlays() end
+local function UpdateFilters() H:CheckInstance("settings") end
 
--- Header
-local header = optionsFrame:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-header:SetPoint("TOPLEFT", 16, -16)
-header:SetText("MDTHelper")
-
-local version = optionsFrame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-version:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -4)
-version:SetText(L["Live route guide for MDT dungeon routes"])
-
-------------------------------------------------------------------------
--- Helpers
-------------------------------------------------------------------------
-local lastWidget = version
-local SPACING = -2
-
-local function MakeCheckbox(label, getFunc, setFunc, tooltip)
-    local cb = CreateFrame("CheckButton", nil, optionsFrame, "UICheckButtonTemplate")
-    cb:SetPoint("TOPLEFT", lastWidget, "BOTTOMLEFT", lastWidget == version and -2 or 0, SPACING)
-    cb:SetScript("OnShow", function(self) self:SetChecked(getFunc()) end)
-    cb:SetScript("OnClick", function(self) setFunc(self:GetChecked()) end)
-
-    local text = cb:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-    text:SetPoint("LEFT", cb, "RIGHT", 4, 1)
-    text:SetText(label)
-
-    if tooltip then
-        cb:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText(label, 1, 1, 1)
-            GameTooltip:AddLine(tooltip, nil, nil, nil, true)
-            GameTooltip:Show()
-        end)
-        cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    end
-
-    lastWidget = cb
-    return cb
+local function Toggle(key, label, tip, onChange, inlineHelp)
+    return {
+        kind = "toggle", label = label, tip = tip, inlineHelp = inlineHelp,
+        get = function() return H.db[key] end,
+        set = function(value)
+            H.db[key] = value
+            if onChange then onChange() end
+        end,
+    }
 end
 
--- Two checkboxes on one row (left + right columns)
-local function MakeCheckboxPair(lbl1, get1, set1, tip1, lbl2, get2, set2, tip2)
-    local cb1 = MakeCheckbox(lbl1, get1, set1, tip1)
-
-    local cb2 = CreateFrame("CheckButton", nil, optionsFrame, "UICheckButtonTemplate")
-    cb2:SetPoint("LEFT", cb1, "LEFT", 190, 0)
-    cb2:SetScript("OnShow", function(self) self:SetChecked(get2()) end)
-    cb2:SetScript("OnClick", function(self) set2(self:GetChecked()) end)
-
-    local text2 = cb2:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-    text2:SetPoint("LEFT", cb2, "RIGHT", 4, 1)
-    text2:SetText(lbl2)
-
-    if tip2 then
-        cb2:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText(lbl2, 1, 1, 1)
-            GameTooltip:AddLine(tip2, nil, nil, nil, true)
-            GameTooltip:Show()
-        end)
-        cb2:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    end
-    return cb1, cb2
+local function Percent(key, label, tip, low, high, onChange)
+    return {
+        kind = "slider", label = label, tip = tip, low = low, high = high, step = 5, suffix = "%",
+        get = function() return math.floor(H.db[key] * 100 + 0.5) end,
+        set = function(value)
+            local previous = H.db[key]
+            H.db[key] = value / 100
+            if onChange then onChange(previous) end
+        end,
+    }
 end
 
-local function MakeSlider(label, min, max, step, fmtFunc, getFunc, setFunc, tooltip)
-    local lbl = optionsFrame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    lbl:SetPoint("TOPLEFT", lastWidget, "BOTTOMLEFT", lastWidget == version and 0 or 2, -6)
-
-    local slider = CreateFrame("Slider", nil, optionsFrame, "OptionsSliderTemplate")
-    slider:SetSize(260, 17)
-    slider:SetPoint("TOPLEFT", lbl, "BOTTOMLEFT", 0, -4)
-    slider:SetMinMaxValues(min, max)
-    slider:SetValueStep(step)
-    slider:SetObeyStepOnDrag(true)
-
-    slider.Low:SetText(fmtFunc(min))
-    slider.High:SetText(fmtFunc(max))
-    slider.Text:SetText("")
-
-    local function UpdateLabel(val)
-        lbl:SetText(label .. ": " .. fmtFunc(val))
-    end
-
-    slider:SetScript("OnShow", function(self)
-        local val = getFunc()
-        self:SetValue(val)
-        UpdateLabel(val)
-    end)
-    slider:SetScript("OnValueChanged", function(self, value)
-        setFunc(value)
-        UpdateLabel(value)
-    end)
-
-    if tooltip then
-        slider:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText(label, 1, 1, 1)
-            GameTooltip:AddLine(tooltip, nil, nil, nil, true)
-            GameTooltip:Show()
-        end)
-        slider:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    end
-
-    lastWidget = slider
-    return slider, lbl
+local function MapSize(i, label, tip)
+    return {
+        kind = "slider", label = label, tip = tip, low = 150, high = 800, step = 10, suffix = " px",
+        get = function() return H.db.mapPopoutSize and H.db.mapPopoutSize[i] or 300 end,
+        set = function(value)
+            local size = H.db.mapPopoutSize or { 300, 300 }
+            size[i] = value
+            H.db.mapPopoutSize = size
+            MDTHelperMapPopout:SetSize(size[1], size[2])
+            UpdateMap()
+        end,
+    }
 end
 
-local function MakeDropdown(label, choices, getFunc, setFunc, tooltip)
-    local container = CreateFrame("Frame", nil, optionsFrame)
-    container:SetSize(200, 28)
-    container:SetPoint("TOPLEFT", lastWidget, "BOTTOMLEFT", lastWidget == version and 0 or 2, -6)
-
-    local lbl = container:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    lbl:SetPoint("LEFT", 0, 0)
-    lbl:SetText(label .. ":")
-
-    local btn = CreateFrame("Button", nil, container, "BackdropTemplate")
-    btn:SetSize(90, 20)
-    btn:SetPoint("LEFT", lbl, "RIGHT", 6, 0)
-    btn:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
-    btn:SetBackdropColor(0.1, 0.1, 0.1, 0.8)
-    btn:SetBackdropBorderColor(0.4, 0.4, 0.4, 1)
-
-    local btnText = btn:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    btnText:SetPoint("CENTER")
-
-    local function UpdateText()
-        local cur = getFunc()
-        for _, c in ipairs(choices) do
-            if c.value == cur then btnText:SetText(c.label); return end
+local guide = {
+    { kind = "toggle", label = L["Enable Overlay"], tip = L["Show the route guide, map and forces overlays in dungeons."],
+      get = function() return H.db.enabled end, set = function(v) H:SetOverlayEnabled(v) end },
+    { kind = "toggle", label = L["Minimap Button"], tip = L["Show the MDTHelper map pin on the minimap."],
+      available = function() return H:HasMinimapIcon() end,
+      get = function() return H:IsMinimapShown() end, set = function(v) H:SetMinimapShown(v) end },
+    Toggle("locked", L["Lock Windows"], L["Prevent moving and resizing the guide and map."], UpdateGuide),
+    Toggle("compactMode", L["Compact Mode"], L["Keep the current pull collapsed to a single row. Also works in minimized mode."], UpdateGuide),
+    Toggle("minimized", L["Minimized Mode"], L["Show the current and next pull only"], UpdateGuide),
+    Percent("bgAlpha", L["Opacity"], L["Guide and map background opacity"], 10, 100, UpdateGuide),
+    Percent("uiScale", L["UI Scale"], L["Scale of the route guide frame"], 50, 200, function(old)
+        local point = H.db.framePoint
+        if point then
+            local ratio = old / H.db.uiScale
+            point[3], point[4] = point[3] * ratio, point[4] * ratio
         end
-        btnText:SetText(cur or "?")
-    end
-
-    btn:SetScript("OnClick", function(self)
-        local cur = getFunc()
-        for i, c in ipairs(choices) do
-            if c.value == cur then
-                local next = choices[(i % #choices) + 1]
-                setFunc(next.value)
-                UpdateText()
-                return
-            end
-        end
-        setFunc(choices[1].value)
-        UpdateText()
-    end)
-
-    btn:SetScript("OnShow", function() UpdateText() end)
-
-    if tooltip then
-        btn:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-            GameTooltip:SetText(label, 1, 1, 1)
-            GameTooltip:AddLine(tooltip, nil, nil, nil, true)
-            GameTooltip:Show()
-        end)
-        btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    end
-
-    lastWidget = container
-    return container
+        MDTHelperGuide:SetScale(H.db.uiScale)
+        UI.Place(MDTHelperGuide, "framePoint")
+        UpdateGuide()
+    end),
+    { kind = "button", label = L["Reset Position & Size"], set = function() H:ResetGuidePosition() end },
+}
+local map = {
+    { kind = "toggle", label = L["Map Only"], tip = L["Show only the dungeon map window. Pull tracking continues in the background."],
+      get = function() return H.db.mapOnly end, set = function(v) H:SetMapOnly(v) end },
+    Toggle("mapFullRoute", L["Full Route on Map"], L["Follow the current pull with the full route marked. Right-click Reset view to fit all pulls on this floor."], UpdateMap),
+    Toggle("mapShowSurround", L["Surrounding Mobs"], L["Show nearby enemies in the current pull view."], UpdateMap),
+    Toggle("mapEditPulls", L["Edit MDT Pulls on Map"], L["Change the selected MDT route directly. Left-click to move a mob into this pull. Right-click to remove it. Linked mobs move together."], UpdateMap),
+    MapSize(1, L["Map Width"], L["Width of the map popout window"]),
+    MapSize(2, L["Map Height"], L["Height of the map popout window"]),
+    { kind = "button", label = L["Reset Map Position & Size"], set = function()
+        H.db.mapPopoutPoint, H.db.mapPopoutSize = nil, nil
+        local frame = MDTHelperMapPopout
+        frame:SetSize(300, 300)
+        UI.Place(frame, "mapPopoutPoint")
+        H:ResetMapView()
+    end },
+}
+local tracking = {
+    { kind = "toggle", label = L["Auto-Advance Pulls"], tip = L["Automatically advance to the next pull based on enemy forces gained"],
+      get = function() return H.db.autoAdvance end, set = function(v) H:SetAutoAdvance(v) end },
+    Percent("pullThreshold", L["Pull Accuracy"], L["Adjust how much of the planned pull you need to finish before advancing."], 50, 100),
+    Toggle("efficiencyTracker", L["Efficiency Tracker"], L["Show ahead/behind indicator comparing actual vs planned forces"], UpdateGuide),
+    Toggle("forcesOverlay", L["Forces on Nameplates"], L["Show forces percentage on enemy nameplates in M+ dungeons"], UpdatePlates),
+    { kind = "choice", label = L["Forces Position"], tip = L["Choose which side of the nameplate shows enemy forces."],
+      order = { "TOP", "BOTTOM", "LEFT", "RIGHT" },
+      values = { TOP = L["Top"], BOTTOM = L["Bottom"], LEFT = L["Left"], RIGHT = L["Right"] },
+      get = function() return H.db.forcesPosition end,
+      set = function(v) H.db.forcesPosition = v; UpdatePlates() end },
+    { kind = "slider", label = L["Nameplate Gap"], low = -150, high = 150, step = 1, suffix = " px",
+      tip = L["Positive values move the label outward. Use a negative value if your nameplate addon enlarges the click area."],
+      get = function() return H.db.forcesOffset end,
+      set = function(v) H.db.forcesOffset = v; UpdatePlates() end },
+}
+-- A native criteria tooltip line cannot be disabled by this addon.
+if not (Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.UnitCriteriaProgress) then
+    tracking[#tracking + 1] = Toggle("forcesTooltip", L["Forces in Tooltip"], L["Show forces percentage in enemy tooltips in M+ dungeons"])
 end
+tracking[#tracking + 1] = Toggle("autoImport", L["Auto-Import Leader Routes"], L["Add and select routes shared by your group leader in MDT, even when the overlay is hidden."])
+tracking[#tracking + 1] = {
+    kind = "button", label = L["Import Bundled Routes"],
+    tip = L["Add missing bundled community routes to MDT, including routes you previously deleted. Existing routes and your selection are preserved."],
+    set = function() H:ImportBundledRoutes() end,
+}
 
-local function PctFmt(val)
-    return math.floor(val * 100 + 0.5) .. "%"
-end
+local roleTip = L["MDTHelper checks your group role first, then your specialization. If neither is known, the guide can still open."]
+local filters = {
+    Toggle("includeNonMythic", L["Include Non-Mythic Dungeons"],
+        L["Mythic and Mythic+ are included by default. Enable this for Normal, Heroic, Timewalking and other dungeon difficulties."], UpdateFilters, true),
+    Toggle("showAsTank", L["Show as Tank"], roleTip, UpdateFilters),
+    Toggle("showAsHealer", L["Show as Healer"], roleTip, UpdateFilters),
+    Toggle("showAsDPS", L["Show as DPS"], roleTip, UpdateFilters, true),
+}
 
-------------------------------------------------------------------------
--- Controls (checkboxes in two columns to save space)
-------------------------------------------------------------------------
-
-MakeCheckboxPair(
-    L["Auto-Import Route"],
-    function() return H.db.autoImport end,
-    function(v) H.db.autoImport = v end,
-    L["Automatically import the party leader's MDT route when entering a dungeon"],
-    L["Auto-Advance Pulls"],
-    function() return H.db.autoAdvance end,
-    function(v) H:SetAutoAdvance(v) end,
-    L["Automatically advance to the next pull based on enemy forces gained"])
-
-MakeCheckboxPair(
-    L["Lock Frame"],
-    function() return H.db.locked end,
-    function(v)
-        H.db.locked = v
-        if H.UpdateUI then H:UpdateUI() end
-    end,
-    L["Prevent moving and resizing the route guide frame"],
-    L["Full Route on Map"],
-    function() return H.db.mapFullRoute end,
-    function(v)
-        H.db.mapFullRoute = v
-        if H.RefreshMapPopout then H:RefreshMapPopout() end
-    end,
-    L["Show all pulls on the map instead of just the current one"])
-
-MakeCheckbox(L["Edit Pulls on Map"],
-    function() return H.db.mapEditPulls end,
-    function(v) H.db.mapEditPulls = v end,
-    L["Left-click a mob on the map popout to add it to the current pull, right-click to remove it. Social-aggro linked mobs are included automatically."])
-
-MakeCheckboxPair(
-    L["Forces on Nameplates"],
-    function() return H.db.forcesOverlay end,
-    function(v) H.db.forcesOverlay = v end,
-    L["Show forces percentage on enemy nameplates in M+ dungeons"],
-    L["Forces in Tooltip"],
-    function() return H.db.forcesTooltip end,
-    function(v) H.db.forcesTooltip = v end,
-    L["Show forces percentage in enemy tooltips in M+ dungeons"])
-
-MakeDropdown(L["Forces Position"], {
-    { label = L["Top"],    value = "TOP" },
-    { label = L["Bottom"], value = "BOTTOM" },
-    { label = L["Left"],   value = "LEFT" },
-    { label = L["Right"],  value = "RIGHT" },
-}, function() return H.db.forcesPosition or "RIGHT" end,
-   function(v) H.db.forcesPosition = v end,
-   L["Where to show the forces % on nameplates (click to cycle)"])
-
-MakeCheckbox(L["Efficiency Tracker"],
-    function() return H.db.efficiencyTracker end,
-    function(v) H.db.efficiencyTracker = v end,
-    L["Show ahead/behind indicator comparing actual vs planned forces"])
-
-MakeCheckbox(L["Compact Mode"],
-    function() return H.db.compactMode end,
-    function(v)
-        H.db.compactMode = v
-        if H.UpdateUI then H:UpdateUI() end
-    end,
-    L["Keep the current pull collapsed to a single row. Also works in minimized mode."])
-
-MakeCheckbox(L["Map Only"],
-    function() return H.db.mapOnly end,
-    function(v) H:SetMapOnly(v) end,
-    L["Show only the dungeon map window. Pull tracking continues in the background."])
+H.optionPages = {
+    { name = L["Guide"], icon = "pin", rows = guide },
+    { name = L["Map"], icon = "map", rows = map },
+    { name = L["Tracking"], icon = "tracking", rows = tracking },
+    { name = L["Filters"], icon = "settings", rows = filters },
+}
 
 ------------------------------------------------------------------------
--- Sliders
+-- Native Settings canvas
 ------------------------------------------------------------------------
+local canvas = CreateFrame("Frame")
+canvas:SetSize(400, 416)
+canvas:Hide()
 
-MakeSlider(L["Opacity"], 0.1, 1.0, 0.05, PctFmt,
-    function() return H.db.bgAlpha or 1 end,
-    function(v)
-        H.db.bgAlpha = v
-        if H.ApplyOpacity then H:ApplyOpacity(v) end
-    end,
-    L["Background transparency of the route guide"])
+local mark = canvas:CreateTexture(nil, "ARTWORK")
+mark:SetSize(36, 36)
+mark:SetPoint("TOPLEFT", 16, -14)
+mark:SetTexture(H.IconTexture)
+local heading = canvas:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+heading:SetPoint("TOPLEFT", mark, "TOPRIGHT", 10, 0)
+heading:SetText("MDTHelper")
+local subtitle = canvas:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+subtitle:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -4)
+subtitle:SetText(L["Live route guide for MDT dungeon routes"])
 
-MakeSlider(L["Pull Accuracy"], 0.5, 1.0, 0.05, PctFmt,
-    function() return H.db.pullThreshold or 1 end,
-    function(v) H.db.pullThreshold = v end,
-    L["Forces required before auto-advancing. Default: 100% (the full planned pull). Lower this to allow a margin for skipped mobs. If you go off route, disable Auto-Advance and navigate manually."])
-
-MakeSlider(L["UI Scale"], 0.5, 2.0, 0.05, PctFmt,
-    function() return H.db.uiScale or 1 end,
-    function(v)
-        H.db.uiScale = v
-        local guide = _G["MDTHelperGuide"]
-        if guide then
-            guide:SetScale(v)
-            local point, _, _, ox, oy = guide:GetPoint()
-            if ox and oy and point == "TOPLEFT" then
-                local maxX = UIParent:GetWidth() / v - 240
-                local minY = -(UIParent:GetHeight() / v - 24)
-                local newX = math.max(0, math.min(ox, maxX))
-                local newY = math.max(minY, math.min(oy, 0))
-                if newX ~= ox or newY ~= oy then
-                    guide:ClearAllPoints()
-                    guide:SetPoint("TOPLEFT", UIParent, "TOPLEFT", newX, newY)
-                    H.db.framePoint = { "TOPLEFT", "TOPLEFT", newX, newY }
+local tabs, selected = {}, 1
+local syncing = false
+local function ShowPage(index)
+    selected, syncing = index, true
+    for i, tab in ipairs(tabs) do
+        tab.page:SetShown(i == index)
+        tab.line:SetShown(i == index)
+        local color = i == index and UI.accent or { 0.82, 0.84, 0.90 }
+        tab.icon:SetVertexColor(unpack(color))
+        tab.label:SetTextColor(unpack(color))
+        if i == index then
+            local y = -4
+            for _, control in ipairs(tab.controls) do
+                local option = control.option
+                local visible = not option.available or option.available()
+                control:SetShown(visible)
+                if visible then
+                    control:SetPoint("TOPLEFT", 0, y)
+                    control.refresh()
+                    y = y - control:GetHeight() - 3
                 end
             end
         end
-    end,
-    L["Scale of the route guide frame"])
-
-local function PxFmt(val) return math.floor(val + 0.5) .. "px" end
-
-MakeSlider(L["Map Width"], 150, 800, 10, PxFmt,
-    function()
-        return H.db.mapPopoutSize and H.db.mapPopoutSize[1] or 300
-    end,
-    function(v)
-        if not H.db.mapPopoutSize then H.db.mapPopoutSize = { 300, 300 } end
-        H.db.mapPopoutSize[1] = v
-        local mf = _G["MDTHelperMapPopout"]
-        if mf then mf:SetWidth(v) end
-        if H.RefreshMapPopout then H:RefreshMapPopout() end
-    end,
-    L["Width of the map popout window"])
-
-MakeSlider(L["Map Height"], 150, 800, 10, PxFmt,
-    function()
-        return H.db.mapPopoutSize and H.db.mapPopoutSize[2] or 300
-    end,
-    function(v)
-        if not H.db.mapPopoutSize then H.db.mapPopoutSize = { 300, 300 } end
-        H.db.mapPopoutSize[2] = v
-        local mf = _G["MDTHelperMapPopout"]
-        if mf then mf:SetHeight(v) end
-        if H.RefreshMapPopout then H:RefreshMapPopout() end
-    end,
-    L["Height of the map popout window"])
-
-------------------------------------------------------------------------
--- Route import and reset buttons
-------------------------------------------------------------------------
-local importBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
-importBtn:SetSize(180, 24)
-importBtn:SetPoint("TOPLEFT", lastWidget, "BOTTOMLEFT", -2, -10)
-importBtn:SetText(L["Import Bundled Routes"])
-importBtn:SetScript("OnClick", function() H:ImportBundledRoutes() end)
-importBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip:SetText(L["Import Bundled Routes"], 1, 1, 1)
-    GameTooltip:AddLine(L["Add missing bundled community routes to MDT, including routes you previously deleted. Existing routes and your selection are preserved."], nil, nil, nil, true)
-    GameTooltip:Show()
-end)
-importBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-
-local resetBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
-resetBtn:SetSize(180, 24)
-resetBtn:SetPoint("LEFT", importBtn, "RIGHT", 10, 0)
-resetBtn:SetText(L["Reset Position & Size"])
-resetBtn:SetScript("OnClick", function()
-    H.db.framePoint = nil
-    H.db.frameHeight = nil
-    H.db.uiScale = 1
-    local guide = _G["MDTHelperGuide"]
-    if guide then
-        guide:SetScale(1)
-        guide:ClearAllPoints()
-        guide:SetPoint("TOPLEFT", UIParent, "TOPLEFT", UIParent:GetWidth() - 260, -200)
     end
-    if H.UpdateUI then H:UpdateUI() end
-    print(L["|cff00ccffMDTHelper|r: Position and size reset to default"])
+    syncing = false
+end
+
+function H:RefreshNativeSettings()
+    if canvas:IsShown() then ShowPage(selected) end
+end
+
+function H:RefreshSettings()
+    self:RefreshNativeSettings()
+    if self.RefreshEllesmere then self:RefreshEllesmere() end
+end
+
+local function Tooltip(widget, opt)
+    if not opt.tip then return end
+    widget:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(opt.label)
+        GameTooltip:AddLine(opt.tip, 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    widget:SetScript("OnLeave", GameTooltip_Hide)
+end
+
+local function MakeRow(page, opt)
+    local row = CreateFrame("Frame", nil, page)
+    row:SetSize(362, 27)
+    row.option = opt
+    if opt.kind == "toggle" then
+        local cb = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+        cb:SetSize(26, 26)
+        cb:SetPoint("TOPLEFT", -3, 0)
+        cb:SetHitRectInsets(0, -330, 0, 0)
+        local text = cb:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+        text:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+        text:SetText(opt.label)
+        if opt.inlineHelp then
+            row:SetHeight(78)
+            local help = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+            help:SetPoint("TOPLEFT", text, "BOTTOMLEFT", 0, -6)
+            help:SetWidth(330)
+            help:SetJustifyH("LEFT")
+            help:SetTextColor(0.76, 0.79, 0.85)
+            help:SetText(opt.tip)
+        end
+        cb:SetScript("OnClick", function(self)
+            opt.set(self:GetChecked())
+            if H.RefreshEllesmere then H:RefreshEllesmere() end
+        end)
+        Tooltip(cb, opt)
+        row.refresh = function() cb:SetChecked(opt.get()) end
+    elseif opt.kind == "button" then
+        local btn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+        btn:SetSize(216, 24)
+        btn:SetPoint("LEFT")
+        btn:SetText(opt.label)
+        btn:SetScript("OnClick", function() opt.set(); ShowPage(selected) end)
+        Tooltip(btn, opt)
+        row.refresh = function() end
+    elseif opt.kind == "slider" then
+        row:SetHeight(42)
+        local label = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+        label:SetPoint("TOPLEFT", 0, -4)
+        label:SetText(opt.label)
+        local value = row:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+        value:SetPoint("TOPRIGHT", -4, -4)
+        local slider = CreateFrame("Slider", nil, row, "OptionsSliderTemplate")
+        slider:SetSize(358, 17)
+        slider:SetPoint("BOTTOMLEFT", 0, 1)
+        slider:SetMinMaxValues(opt.low, opt.high)
+        slider:SetValueStep(opt.step)
+        slider:SetObeyStepOnDrag(true)
+        slider.Low:SetText("")
+        slider.High:SetText("")
+        slider.Text:SetText("")
+        local function Format(v) value:SetText(math.floor(v + 0.5) .. opt.suffix) end
+        slider:SetScript("OnValueChanged", function(_, v)
+            if syncing then return end
+            opt.set(v)
+            Format(v)
+        end)
+        Tooltip(slider, opt)
+        row.refresh = function()
+            local v = opt.get()
+            slider:SetValue(v)
+            Format(v)
+        end
+    elseif opt.kind == "choice" then
+        local label = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+        label:SetPoint("LEFT")
+        label:SetText(opt.label)
+        local choices = {}
+        for i, key in ipairs(opt.order) do
+            local btn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+            btn:SetSize(59, 23)
+            btn:SetPoint("LEFT", 118 + (i-1)*60, 0)
+            btn:SetText(opt.values[key])
+            btn.indicator = btn:CreateTexture(nil, "OVERLAY")
+            btn.indicator:SetSize(38, 2)
+            btn.indicator:SetPoint("BOTTOM", 0, 1)
+            UI.OnTheme(function() btn.indicator:SetColorTexture(unpack(UI.accent)) end)
+            btn:SetScript("OnClick", function() opt.set(key); row.refresh() end)
+            Tooltip(btn, opt)
+            choices[key] = btn
+        end
+        row.refresh = function()
+            local current = opt.get()
+            for key, btn in pairs(choices) do
+                btn:SetEnabled(key ~= current)
+                btn.indicator:SetShown(key == current)
+            end
+        end
+    end
+    return row
+end
+
+local tabStep = math.floor((canvas:GetWidth() - 32) / #H.optionPages)
+for index, spec in ipairs(H.optionPages) do
+    local tab = CreateFrame("Button", nil, canvas)
+    tab:SetSize(tabStep - 2, 28)
+    tab:SetPoint("TOPLEFT", 16 + (index - 1)*tabStep, -62)
+    tab.icon = UI.Glyph(tab, spec.icon, 16)
+    tab.icon:ClearAllPoints()
+    tab.icon:SetPoint("LEFT", 5, 0)
+    tab.label = tab:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    tab.label:SetPoint("LEFT", tab.icon, "RIGHT", 4, 0)
+    tab.label:SetPoint("RIGHT", -2, 0)
+    tab.label:SetJustifyH("LEFT")
+    tab.label:SetWordWrap(false)
+    tab.label:SetText(spec.name)
+    tab.line = tab:CreateTexture(nil, "OVERLAY")
+    tab.line:SetSize(tab:GetWidth(), 2)
+    tab.line:SetPoint("BOTTOM")
+    tab:SetHighlightTexture("Interface\\Buttons\\WHITE8X8")
+    tab:GetHighlightTexture():SetAlpha(0.1)
+    tab:SetScript("OnClick", function() ShowPage(index) end)
+    tab.controls = {}
+    tab.page = CreateFrame("Frame", nil, canvas)
+    tab.page:SetPoint("TOPLEFT", 20, -96)
+    tab.page:SetSize(364, 304)
+    tab.page:Hide()
+    for _, opt in ipairs(spec.rows) do tab.controls[#tab.controls + 1] = MakeRow(tab.page, opt) end
+    tabs[index] = tab
+end
+
+UI.OnTheme(function()
+    for _, tab in ipairs(tabs) do tab.line:SetColorTexture(unpack(UI.accent)) end
+    if canvas:IsShown() then ShowPage(selected) end
 end)
-
-------------------------------------------------------------------------
--- Required callbacks
-------------------------------------------------------------------------
-optionsFrame.OnCommit = function() end
-optionsFrame.OnDefault = function() end
-optionsFrame.OnRefresh = function() end
-
-------------------------------------------------------------------------
--- Register with WoW Settings
-------------------------------------------------------------------------
-H.settingsCategory = Settings.RegisterCanvasLayoutCategory(optionsFrame, "MDTHelper")
+canvas.OnCommit = function() end
+canvas.OnDefault = function() end
+canvas.OnRefresh = function() ShowPage(selected) end
+canvas:SetScript("OnShow", canvas.OnRefresh)
+H.settingsCategory = Settings.RegisterCanvasLayoutCategory(canvas, "MDTHelper")
 Settings.RegisterAddOnCategory(H.settingsCategory)
+
+-- Only open a settings UI outside combat, even for launcher and slash clicks.
+local deferred = CreateFrame("Frame")
+function H:ToggleSettings(native)
+    if InCombatLockdown() then
+        if deferred.native == nil then print("|cff00ccffMDTHelper|r: " .. L["Settings will open after combat."]) end
+        deferred.native = not not native
+        deferred:RegisterEvent("PLAYER_REGEN_ENABLED")
+        return
+    end
+    if not native and self.OpenEllesmere and self:OpenEllesmere() then return end
+    Settings.OpenToCategory(self.settingsCategory:GetID())
+end
+deferred:SetScript("OnEvent", function(self, event)
+    self:UnregisterEvent(event)
+    local native = self.native
+    self.native = nil
+    H:ToggleSettings(native)
+end)

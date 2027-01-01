@@ -22,7 +22,7 @@ local function newFrame()
         __index = function(_, key)
             if key == "SetScript" then return function(self, event, callback) self.scripts[event] = callback end end
             if key == "GetScript" then return function(self, event) return self.scripts[event] end end
-            if key == "CreateFontString" or key == "CreateTexture" then return newFrame end
+            if key == "CreateFontString" or key == "CreateTexture" or key == "GetHighlightTexture" then return newFrame end
             if key == "SetText" then return function(self, text) self.text = text end end
             if key == "Show" then return function(self) self.shown = true end end
             if key == "Hide" then return function(self) self.shown = false end end
@@ -44,10 +44,12 @@ local function setup()
     _G.MDTcommsObject = nil
     _G.MDTFrame = nil
     _G.MDTHelperDB = nil
+    _G.UnitGroupRolesAssigned = function() return state.role end
     _G.SlashCmdList = {}
     _G.CreateFrame = newFrame
     _G.print = function(message) state.messages[#state.messages + 1] = message end
     _G.strlower = string.lower
+    _G.strtrim = function(value) return value:match("^%s*(.-)%s*$") end
     _G.wipe = function(tbl) for key in pairs(tbl) do tbl[key] = nil end end
     _G.GetRealmName = function() return "Home Realm" end
     _G.GetNormalizedRealmName = function() return "HomeRealm" end
@@ -112,6 +114,7 @@ local function setup()
     _G.GetLocale = function() return "enUS" end
     assert(loadfile("MDTHelper/Locales.lua"))("MDTHelper", H)
     assert(loadfile("MDTHelper/Core.lua"))("MDTHelper", H)
+    assert(loadfile("MDTHelper/Widgets.lua"))("MDTHelper", H)
     H.BuildRoute = function() state.rebuilds = state.rebuilds + 1 end
     H.EnsureModernMDTReady = function() state.loadRequests = (state.loadRequests or 0) + 1 end
     state.H = H
@@ -169,10 +172,10 @@ local function test(name, run)
     realPrint("PASS " .. name)
 end
 
-local function setInstance(inInstance, instanceType, instanceID)
+local function setInstance(inInstance, instanceType, instanceID, difficulty)
     _G.IsInInstance = function() return inInstance, instanceType end
     _G.GetInstanceInfo = function()
-        return "Localized Dungeon", instanceType, 0, "", 5, 0, false, instanceID
+        return "Localized Dungeon", instanceType, difficulty, "", 5, 0, false, instanceID
     end
 end
 
@@ -182,7 +185,7 @@ test("garrison party type never activates a dungeon or loads a route", function(
     H.db.mapPopout = true
     H.pulls = { { totalForces = 100 } }
     H._modernMDTLoading = true
-    setInstance(false, "party", 1159)
+    setInstance(false, "party", 1159, 23)
     H:CheckInstance()
     assert(not H.activeDungeon and not H.db.mapPopout and #H.pulls == 0)
     assert(not H._modernMDTLoading and not s.loadRequests and s.rebuilds == 0)
@@ -196,7 +199,7 @@ end)
 
 test("dungeon entry opens the map once and repeated events preserve progress", function()
     local s, H = setup()
-    setInstance(true, "party", 1234)
+    setInstance(true, "party", 1234, 23)
     H:CheckInstance()
     assert(H.activeDungeon and H.db.mapPopout and s.rebuilds == 1)
     H.pulls = { { totalForces = 100, completed = true }, { totalForces = 100 } }
@@ -205,7 +208,7 @@ test("dungeon entry opens the map once and repeated events preserve progress", f
     H:CheckInstance()
     assert(not H.db.mapPopout and s.rebuilds == 1)
     assert(H.currentPullIdx == 2 and H.totalForcesGained == 120 and H.pullForcesAccum == 20)
-    setInstance(true, "party", 5678)
+    setInstance(true, "party", 5678, 8)
     H:CheckInstance()
     assert(H.db.mapPopout and s.rebuilds == 2)
     setInstance(false, "none", 1116)
@@ -216,7 +219,7 @@ end)
 test("disabled addon stays disabled on dungeon entry", function()
     local s, H = setup()
     H.db.enabled, H.db.mapPopout = false, false
-    setInstance(true, "party", 1234)
+    setInstance(true, "party", 1234, 23)
     H:CheckInstance()
     assert(not H.db.enabled and not H.db.mapPopout)
 end)
@@ -224,10 +227,53 @@ end)
 test("raid and scenario instances do not activate the dungeon guide", function()
     for _, instanceType in ipairs({ "raid", "scenario" }) do
         local s, H = setup()
-        setInstance(true, instanceType, 1234)
+        H.db.includeNonMythic = true
+        setInstance(true, instanceType, 1234, 16)
         H:CheckInstance()
         assert(not H.activeDungeon and not H.db.mapPopout and s.rebuilds == 0)
     end
+end)
+
+test("status explains active filters without loading a route or changing settings", function()
+    local s, H = setup()
+    local function status()
+        s.messages = {}
+        SlashCmdList.MDTHELPER("status")
+        return table.concat(s.messages, "\n")
+    end
+    setInstance(true, "party", 1234, 1)
+    H:CheckInstance()
+    assert(status():find("This difficulty is hidden", 1, true))
+    s.role, H.db.showAsTank = "TANK", false
+    setInstance(true, "party", 1234, 23)
+    H:CheckInstance()
+    assert(status():find("Your role is hidden", 1, true))
+    H.db.enabled = false
+    assert(not status():find("Filters"))
+    H.db.enabled = true
+    setInstance(false, "none", 1116)
+    assert(not status():find("Filters") and not H.db.showAsTank and not H.db.includeNonMythic)
+    assert(not s.loadRequests and s.rebuilds == 0)
+end)
+
+test("legacy dungeon selection waits for an allowed difficulty and role", function()
+    local s, H = setup()
+    local switches = 0
+    _G.MDT = {
+        GetDB = function() return s.db end,
+        zoneIdToDungeonIdx = { [123] = 2 },
+        UpdateToDungeon = function(_, idx) assert(idx == 2); switches = switches + 1 end,
+    }
+    _G.C_Map = { GetBestMapForUnit = function(unit) assert(unit == "player"); return 123 end }
+    setInstance(true, "party", 1234, 2)
+    H:CheckInstance()
+    assert(switches == 0 and s.db.currentDungeonIdx == 1)
+    H.db.includeNonMythic, H.db.showAsHealer, s.role = true, false, "HEALER"
+    H:CheckInstance("settings")
+    assert(switches == 0 and s.rebuilds == 0)
+    s.role = "TANK"
+    H:CheckInstance("PLAYER_ROLES_ASSIGNED")
+    assert(switches == 1 and s.db.currentDungeonIdx == 2 and H.activeDungeon and s.rebuilds == 1)
 end)
 
 test("modern share works without the removed MDT global", function()
@@ -249,6 +295,47 @@ test("modern share works without the removed MDT global", function()
     assert(s.chat[1] == "[MDT_v2: Tester+HomeRealm - Dungeon: Route]")
     local decoded = H:DecodeMDTPreset(s.sends[1][2])
     assert(decoded.difficulty == 12 and #decoded.uid == 11)
+end)
+
+test("restricted chat prevents bulk sharing without blocking a local copy", function()
+    local s, H = setup()
+    C_ChatInfo.InChatMessagingLockdown = function() return true end
+    H:ShareRoute()
+    assert(#s.sends == 0 and not s.chat and s.messages[#s.messages]:find("restricting chat"))
+    H:CopyRouteString()
+    assert(H.exportFrame.shown)
+end)
+
+test("chat restrictions or failures during bulk transfer cannot announce success", function()
+    for _, mode in ipairs({ "lockdown", "error", "declined" }) do
+        local s, H = setup()
+        H:ShareRoute()
+        s.progress(nil, 100, 100, true)
+        if mode == "lockdown" then
+            C_ChatInfo.InChatMessagingLockdown = function() return true end
+        else
+            C_ChatInfo.SendChatMessage = function()
+                if mode == "error" then error("chat unavailable") end
+                return false
+            end
+        end
+        s:flush()
+        assert(not s.chat and not s.messages[#s.messages]:find("Route shared"))
+    end
+end)
+
+test("unavailable name or dungeon cannot produce an unusable MDT link", function()
+    local s, H = setup()
+    MythicDungeonToolsAPI.GetDungeonName = function() return "-" end
+    H:ShareRoute()
+    assert(#s.sends == 0)
+    MythicDungeonToolsAPI.GetDungeonName = function() return "Dungeon" end
+    local hidden = {}
+    _G.issecretvalue = function(value) return value == hidden end
+    _G.UnitFullName = function() return hidden, hidden end
+    H:ShareRoute()
+    _G.issecretvalue = nil
+    assert(#s.sends == 0 and not s.chat)
 end)
 
 test("modern copy uses the current export format and existing dialog", function()
@@ -416,7 +503,7 @@ test("MDT 6.3.10 route changes use the public route callback", function()
     local s, H = setup()
     local callbacks = {}
     MythicDungeonToolsAPI.RegisterRouteChangedCallback = function(_, callback) callbacks[#callbacks + 1] = callback end
-    H.db = { mapPopout = true }
+    H.db.mapPopout = true
     assert(H:HookModernPresetChanges() and H:HookModernPresetChanges())
     assert(#callbacks == 1)
     s.db.presets[1][3] = s.db.presets[1][2]
@@ -598,7 +685,7 @@ test("manual import restores deleted seeds and remains idempotent", function()
     assert(s.messages[#s.messages]:find("0 imported, 8 already present", 1, true))
 end)
 
-test("manual import recovers an MDT reset and preserves the selected sentinel", function()
+test("manual import selects a real preset after an MDT reset with only a placeholder", function()
     local s, H = setupBundles()
     H:SeedBundledRoutes()
     for _, idx in ipairs(s.bundleIndices) do
@@ -607,10 +694,10 @@ test("manual import recovers an MDT reset and preserves the selected sentinel", 
     end
     H:ImportBundledRoutes()
     for _, idx in ipairs(s.bundleIndices) do
-        assert(#s.db.presets[idx] == 2 and s.db.currentPreset[idx] == 2)
+        assert(#s.db.presets[idx] == 2 and s.db.currentPreset[idx] == 1)
         assert(s.db.presets[idx][2].value == 0)
     end
-    assert(s.selection == 2 and not s.fired)
+    assert(s.selection == 1 and not s.fired)
     assert(s.messages[#s.messages]:find("8 imported, 0 already present", 1, true))
 end)
 
@@ -693,6 +780,212 @@ test("legacy manual import refreshes the dropdown without firing selection", fun
     H:ImportBundledRoutes()
     assert(s.labels[2] and s.selection == 1 and not s.fired)
     assert(s.messages[#s.messages]:find("8 imported, 0 already present", 1, true))
+end)
+
+test("official single-route copy keeps the original difficulty and falls back on duplicate UIDs", function()
+    local s, H = setup()
+    local route = s.db.presets[1][1]
+    route.difficulty = 7
+    local calls = 0
+    MythicDungeonToolsAPI.ExportRoutes = function(_, uid)
+        calls = calls + 1
+        assert(uid and uid == route.uid)
+        return "official-export"
+    end
+    H:CopyRouteString()
+    assert(H.exportFrame.editBox.text == "official-export" and calls == 1 and route.difficulty == 7)
+    s.db.presets[2] = { { text = "Other", uid = route.uid } }
+    H:CopyRouteString()
+    assert(calls == 1 and H:DecodeMDTPreset(H.exportFrame.editBox.text).text == "Route")
+    s.db.presets[2] = nil
+    MythicDungeonToolsAPI.ExportRoutes = function() error("unavailable") end
+    H:CopyRouteString()
+    local decoded = H:DecodeMDTPreset(H.exportFrame.editBox.text)
+    assert(decoded.difficulty == 12 and route.difficulty == 7)
+    H:ShareRoute()
+    assert(H:DecodeMDTPreset(s.sends[1][2]).difficulty == 12 and route.difficulty == 7)
+end)
+
+test("no delayed chat announcement after the party dissolves", function()
+    local s, H = setup()
+    H:ShareRoute()
+    s.progress(nil, 100, 100, true)
+    s.grouped = false
+    s:flush()
+    assert(not s.chat)
+end)
+
+test("auto-import accepts real hex colors and RGB tables but drops seed identity", function()
+    local expected = { "ff3eff", "EE33AA", "ff0000", "1aff00", "10da02" }
+    for i, color in ipairs({ "ff3eff", "EE33AA", { 1, 0, 0 }, { r = 0.1, g = 1, b = 0 }, { 16,218,2 } }) do
+        local s, H = setup()
+        s:dropdown()
+        local route = preset("A valid share")
+        route.mdtHelperSeedID = "do-not-inherit"
+        route.value.pulls[1].color = color
+        H:OnMDTPresetReceived("MDTPreset", H:EncodeMDTPreset(route), "PARTY", "Leader-OtherRealm")
+        s:flush()
+        local received = s.db.presets[1][2]
+        assert(received.text == route.text and received.value.pulls[1].color == expected[i] and not received.mdtHelperSeedID)
+    end
+end)
+
+test("ignore malformed colors, missing pulls, invalid clones and non-group traffic", function()
+    local s, H = setup()
+    s:dropdown()
+    local function send(incoming, channel)
+        H:OnMDTPresetReceived("MDTPreset", H:EncodeMDTPreset(incoming), channel or "PARTY", "Leader-OtherRealm")
+    end
+    send(preset(), "WHISPER")
+    send(preset(), "GUILD")
+    for _, change in ipairs({
+        function(v) v.pulls[1].color = "broken" end,
+        function(v) v.pulls[1].color = { r=0, g=1 } end,
+        function(v) v.pulls[1].color = { -0.5, 0, 1 } end,
+        function(v) v.pulls[1].color = { 256, 0, 0 } end,
+        function(v) v.pulls[1][2] = { [0]=1 } end,
+        function(v) v.pulls = {} end,
+        function(v) v.pulls[3] = {} end,
+        function(v) v.currentPull = 2 end,
+        function(v) v.currentSublevel = 0 end,
+    }) do
+        local route = preset()
+        change(route.value)
+        send(route)
+    end
+    s:flush()
+    assert(not s.loadRequests and #s.db.presets[1] == 2)
+end)
+
+test("a leader's other dungeon never changes the active run or a subsequent instance", function()
+    local s, H = setup()
+    s:dropdown()
+    H.activeDungeon, H._lastInstanceID, H._modernExpectedDungeonIdx = true, 314, 2
+    H:QueueModernPresetImport(preset("Wrong dungeon"), "Leader-OtherRealm")
+    assert(not s.loadRequests)
+    H._modernExpectedDungeonIdx = 1
+    H:QueueModernPresetImport(preset("Right dungeon"), "Leader-OtherRealm")
+    H._lastInstanceID = 315
+    s:flush()
+    assert(s.loadRequests == 1 and #s.db.presets[1] == 2 and not H._pendingModernImport)
+end)
+
+test("a delayed copy waits for the intended dungeon and cancels across zones", function()
+    local s, H = setup()
+    H._modernMDTLoading, H._modernExpectedDungeonIdx, H._lastInstanceID = true, 1, 1234
+    function H:EnsureModernMDTReady(_, idx) assert(idx == 1) end
+    H:CopyRouteString()
+    assert(not H.exportFrame)
+    H._modernMDTLoading = nil
+    s:flush()
+    assert(H.exportFrame.shown)
+    H._modernMDTLoading = true
+    H:ShareRoute()
+    H._lastInstanceID, H._modernMDTLoading = 5678, nil
+    s:flush()
+    assert(#s.sends == 0)
+end)
+
+test("map edits do not mutate a loading route or ignore the edit switch", function()
+    local s, H = setup()
+    local route = s.db.presets[1][1]
+    H._loadedPreset = route
+    H._modernMDTLoading = true
+    H:TogglePullMob(1,1,false)
+    assert(route.value.pulls[1][1][1] == 1)
+    H._modernMDTLoading, H.db.mapEditPulls = nil, false
+    H:TogglePullMob(1,1,false)
+    assert(route.value.pulls[1][1][1] == 1)
+end)
+
+test("map edits move linked enemies once even across holes left by MDT normalization", function()
+    local s, H = setup()
+    local route = s.db.presets[1][1]
+    local pulls = route.value.pulls
+    H._loadedPreset, H.dungeonIdx, H.currentPullIdx = route, 1, 1
+    H.mdtEnemies = {
+        { clones = { [5] = { g = 7, sublevel = 1 } } },
+        { clones = { { g = 7, sublevel = 1 }, { g = 7, sublevel = 2 } } },
+    }
+    pulls[1] = { { [8] = 5 }, { [3] = 8, [5] = 9 } }
+    pulls[2] = { { [1] = 3, [9] = 5, [10] = 5 }, { [8] = 1, [12] = 2 } }
+    H:TogglePullMob(1, 5, true)
+    assert(pulls[1][1][8] == 5 and not pulls[1][1][1], "the existing clone must not be added twice")
+    assert(table.concat(pulls[1][2], ",") == "8,9,1")
+    assert(table.concat(pulls[2][1], ",") == "3" and not pulls[2][1][9] and not pulls[2][1][10])
+    assert(table.concat(pulls[2][2], ",") == "2", "same group on a different floor must not move")
+    H:TogglePullMob(1, 5, false)
+    assert(not next(pulls[1][1]) and table.concat(pulls[1][2], ",") == "8,9")
+end)
+
+test("missing bundle data never re-decodes available routes on each poll", function()
+    local s, H = setupBundles()
+    local calls, actual = 0, C_EncodingUtil.DeserializeCBOR
+    C_EncodingUtil.DeserializeCBOR = function(encoded) calls = calls + 1; return actual(encoded) end
+    s.db.presets[s.bundleIndices[2]] = nil
+    H:ImportBundledRoutes()
+    s:flush()
+    assert(calls == 7, "unexpected CBOR decode count " .. calls)
+end)
+
+test("selected New Preset cannot trigger a destructive MDT normalization after insertion", function()
+    local s, H = setupBundles()
+    local index = s.db.currentDungeonIdx
+    local original = s.db.presets[index][1]
+    s.db.currentPreset[index] = 2
+    H:ImportBundledRoutes()
+    local list = s.db.presets[index]
+    assert(H:GetCurrentMDTPreset() == original and #list == 3 and list[3].value == 0)
+    s.db.currentPreset[index] = 3
+    H:ImportBundledRoutes()
+    assert(H:GetCurrentMDTPreset() == original and s.selection == 1)
+end)
+
+test("manual restoration leaves copies with an inherited seed tag independent", function()
+    local s, H = setupBundles()
+    local index = s.db.currentDungeonIdx
+    H:SeedBundledRoutes()
+    local customized = copy(s.db.presets[index][2])
+    customized.text, customized.uid = "My copy", nil
+    s.db.presets[index][2] = customized
+    H:ImportBundledRoutes()
+    local list = s.db.presets[index]
+    assert(list[2] == customized and #list == 4 and list[3].uid == "bundled" .. index)
+    list[1].value.pulls = {}
+    H:SelectBundledRoute(index)
+    assert(H:GetCurrentMDTPreset() == list[3])
+end)
+
+test("browsing another dungeon cannot redirect guide sharing, copy or its tooltip", function()
+    local s, H = setup()
+    local active = preset("Active route")
+    active.value.currentDungeonIdx = 2
+    s.db.presets[2], s.db.currentPreset[2] = {active}, 1
+    H.activeDungeon, H._modernExpectedDungeonIdx, H.dungeonIdx, H._loadedPreset = true, 2, 2, active
+    MythicDungeonToolsAPI.GetDungeonName = function(_, idx) return "Dungeon " .. idx end
+    H:ShareRoute()
+    H:CopyRouteString()
+    assert(H:DecodeMDTPreset(s.sends[1][2]).value.currentDungeonIdx == 2)
+    assert(H:DecodeMDTPreset(H.exportFrame.editBox.text).text == "Active route")
+    assert(H:GetCurrentDungeonName() == "Dungeon 2" and s.db.currentDungeonIdx == 1)
+end)
+
+test("a temporarily hidden run still protects the guide dungeon for sharing and leader imports", function()
+    local s, H = setup()
+    local active = preset("Filtered route")
+    active.value.currentDungeonIdx = 2
+    s.db.presets[2], s.db.currentPreset[2] = {active}, 1
+    H.activeDungeon, H._lastInstanceID = true, 314
+    H._modernExpectedDungeonIdx, H.dungeonIdx, H._loadedPreset = 2, 2, active
+    s.role, H.db.showAsHealer = "HEALER", false
+    setInstance(true, "party", 314, 8)
+    H:CheckInstance("settings")
+    assert(not H.activeDungeon and not H.db.mapPopout)
+    H:QueueModernPresetImport(preset("Wrong dungeon"), "Leader-OtherRealm")
+    assert(not s.loadRequests and not H._pendingModernImport)
+    H:CopyRouteString()
+    assert(H:DecodeMDTPreset(H.exportFrame.editBox.text).text == "Filtered route")
+    assert(s.db.currentDungeonIdx == 1)
 end)
 
 realPrint(string.format("%d compatibility tests passed", passed))
