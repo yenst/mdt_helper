@@ -1,3 +1,10 @@
-# Local test builds and Python bytecode
+# Addon packages, local installations and backups
 /dist/
+/.release/
+/backups/
+*.[zZ][iI][pP]
+
+# Machine-specific preferences and Python bytecode
+/.claude/settings.local.json
 __pycache__/
+*.pyc

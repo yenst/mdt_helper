@@ -76,17 +76,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Check a temporary archive without saving a release")
-    mode.add_argument("--output", type=Path, help="Save a verified ZIP to this new path")
+    mode.add_argument("--output", type=Path, help="Save a new verified ZIP (default: dist/MDTHelper.<version>.zip)")
     args = parser.parse_args()
     toc = (ADDON / "MDTHelper.toc").read_text(encoding="utf-8")
     match = re.search(r"^## Version: ([0-9]+(?:\.[0-9]+)+)$", toc, re.MULTILINE)
     require(match, "Missing or invalid TOC version")
-    output = args.output or ROOT / f"{NAME}.{match[1]}.zip"
+    output = args.output or ROOT / "dist" / f"{NAME}.{match[1]}.zip"
     if not args.check:
         require(output.suffix.lower() == ".zip", "Output filename must end in .zip")
         require(ADDON not in output.resolve().parents, "Keep archives outside the addon folder")
         require(not output.exists(), f"Refusing to overwrite an existing release: {output}")
-        require(output.parent.is_dir(), f"Output directory does not exist: {output.parent}")
+        if args.output is not None:
+            require(output.parent.is_dir(), f"Output directory does not exist: {output.parent}")
 
     lua, luac = shutil.which("lua5.1"), shutil.which("luac5.1")
     require(lua and luac, "Release checks require lua5.1 and luac5.1")
@@ -114,6 +115,8 @@ def main():
             print(f"== {suite.name}", flush=True)
             subprocess.run([lua, str(suite)], cwd=extracted, check=True)
         if not args.check:
+            if args.output is None:
+                output.parent.mkdir(exist_ok=True)
             with output.open("xb") as destination:
                 destination.write(archive.read_bytes())
         print(f"Verified {len(manifest)} addon files and {len(suites)} Lua suites in the extracted ZIP.")

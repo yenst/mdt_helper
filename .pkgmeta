@@ -13,6 +13,7 @@ move-folders:
 ignore:
   - .claude
   - assets
+  - docs
   - tests
   - scripts
   - backups
@@ -21,8 +22,6 @@ ignore:
   - README.md
   - CLAUDE.md
   - CURSEFORGE.md
-  - NAMEPLATE_NOTES.md
   - RELEASE_NOTES.md
-  - RELEASE_NOTES_*.md
 
 enable-nolib-creation: no

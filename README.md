@@ -2,7 +2,7 @@
 
 Follow a [Mythic Dungeon Tools](https://www.curseforge.com/wow/addons/mythic-dungeon-tools) route in a retail World of Warcraft dungeon. The guide keeps the current pull in view, tracks enemy forces and shows the planned enemies on a separate map.
 
-[Release notes](RELEASE_NOTES.md) · [Project audit](assets/audit/README.md) · [Icon sheet](assets/audit/icons.png) · [Local interactive preview](assets/audit/preview.html)
+[Download the latest release](https://github.com/yenst/mdt_helper/releases/latest) · [Release notes](RELEASE_NOTES.md) · [Project audit](assets/audit/README.md) · [Icon sheet](assets/audit/icons.png) · [Local interactive preview](assets/audit/preview.html)
 
 ![Offline guide and map header preview with an example 28-force deficit](assets/audit/guide.png)
 
@@ -11,7 +11,7 @@ The preview uses the addon's textures and positions recorded from Lua tests. Let
 ## Get started
 
 1. Install **Mythic Dungeon Tools**. With MDT 6.2 or later, keep **Mythic Dungeon Tools (MDT) - UI** enabled. Older dungeons may also need **MDT Legacy**.
-2. Copy the whole `MDTHelper` folder, including `Media`, into `World of Warcraft/_retail_/Interface/AddOns/`. The TOC should be at `AddOns/MDTHelper/MDTHelper.toc`. Restart WoW after adding files or textures.
+2. Download the `MDTHelper-v<version>.zip` asset from [GitHub Releases](https://github.com/yenst/mdt_helper/releases). Extract the whole `MDTHelper` folder, including `Media`, into `World of Warcraft/_retail_/Interface/AddOns/`. The TOC should be at `AddOns/MDTHelper/MDTHelper.toc`. Restart WoW after adding files or textures.
 3. Pick a route in MDT. The guide opens automatically in **Mythic and Mythic+** dungeons. For other difficulties, enable **Filters → Include Non-Mythic Dungeons** in `/mdth settings`. Left-click the purple map pin for a manual preview, even if a filter hides the guide. Right-click for settings. Both clicks open settings when the overlay is disabled.
 4. Check the planned total before starting the key. An amber warning gives the exact number of missing forces when MDTHelper can calculate a deficit. Hover for planned and required totals. Check the route in MDT and plan additional enemies if needed.
 
@@ -109,7 +109,11 @@ python3 scripts/audit_routes.py "/path/to/Interface/AddOns/MythicDungeonTools" -
 
 The optional `--ui` pass walks each pull in five layouts and four sizes with mocked WoW frames. It checks marker and number positions, framing of the selected pack, and the full-floor fit. Use `--ui zhCN` to exercise translated controls or `--ui deDE` for fallback.
 
-Before publishing, complete the [in-game checks](assets/audit/README.md#in-game-verification), update `## Version` in the TOC and write the player-facing changes in [RELEASE_NOTES.md](RELEASE_NOTES.md). Run `python3 scripts/package_release.py` to create a new `MDTHelper.<version>.zip`. For a test build, use `--output /path/to/preview.zip`. Existing archives are preserved. The GitHub workflow verifies pull requests and pushes to main. A matching version tag triggers the BigWigs release job, which publishes the addon and release notes to GitHub and CurseForge.
+Before publishing, complete the [in-game checks](assets/audit/README.md#in-game-verification), update `## Version` in the TOC and write the player-facing changes in [RELEASE_NOTES.md](RELEASE_NOTES.md). The [older release notes](docs/releases/) and [nameplate investigation](docs/NAMEPLATE_NOTES.md) are kept under `docs/`.
+
+Run `python3 scripts/package_release.py` to create `dist/MDTHelper.<version>.zip`. The script creates `dist/` on the first build and preserves existing archives. Use `--output /path/to/preview.zip` for a separate test build. ZIPs, local backups and build directories are ignored by Git.
+
+The GitHub workflow verifies pull requests and pushes to main. A matching version tag triggers the BigWigs release job, which publishes the addon and release notes to GitHub and CurseForge.
 
 ### Translation
 
